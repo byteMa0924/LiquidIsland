@@ -1,9 +1,11 @@
 """
 Ultra-fast Win32 Desktop Backdrop Capture + WDA_EXCLUDEFROMCAPTURE + Fullscreen Detection.
 Captures ONLY the small strip behind the Dynamic Island without capturing the island itself.
+Supports exact physical coordinates across multi-monitor mixed-DPI setups and pill-local luminance sampling.
 """
 import ctypes
 from ctypes import wintypes
+from typing import Optional, Tuple
 import numpy as np
 
 user32 = ctypes.windll.user32
@@ -91,8 +93,25 @@ def exclude_window_from_capture(hwnd: int) -> bool:
         return False
 
 
-def is_fullscreen_app_active(own_hwnd: int, screen_w: int, screen_h: int) -> bool:
-    """Return True if another foreground window covers the entire primary monitor."""
+def get_window_physical_rect(hwnd: int) -> Optional[Tuple[int, int, int, int]]:
+    """Return (x, y, w, h) in exact physical screen pixels via Win32 GetWindowRect."""
+    try:
+        rect = RECT()
+        if user32.GetWindowRect(wintypes.HWND(hwnd), ctypes.byref(rect)):
+            return int(rect.left), int(rect.top), max(1, int(rect.right - rect.left)), max(1, int(rect.bottom - rect.top))
+    except Exception:
+        pass
+    return None
+
+
+def is_fullscreen_app_active(
+    own_hwnd: int,
+    mon_left: int,
+    mon_top: int,
+    mon_w: int,
+    mon_h: int,
+) -> bool:
+    """Return True if another foreground window covers the entire monitor containing the island."""
     try:
         fg = user32.GetForegroundWindow()
         if not fg or fg == own_hwnd:
@@ -108,10 +127,15 @@ def is_fullscreen_app_active(own_hwnd: int, screen_w: int, screen_h: int) -> boo
         if not user32.GetWindowRect(fg, ctypes.byref(rect)):
             return False
 
-        # Must cover full screen (allow 2px tolerance)
-        covers_w = (rect.right - rect.left) >= (screen_w - 2)
-        covers_h = (rect.bottom - rect.top) >= (screen_h - 2)
-        if not (covers_w and covers_h and rect.left <= 2 and rect.top <= 2):
+        mon_right = mon_left + mon_w
+        mon_bottom = mon_top + mon_h
+        covers = (
+            rect.left <= mon_left + 2
+            and rect.top <= mon_top + 2
+            and rect.right >= mon_right - 2
+            and rect.bottom >= mon_bottom - 2
+        )
+        if not covers:
             return False
 
         # Exclude normal maximized windows with a title bar (WS_CAPTION) unless borderless
@@ -150,7 +174,7 @@ class BackdropCapturer:
         bmi = BITMAPINFO()
         bmi.bmiHeader.biSize = ctypes.sizeof(BITMAPINFOHEADER)
         bmi.bmiHeader.biWidth = self._w
-        bmi.bmiHeader.biHeight = -self._h  # top-down DIB
+        bmi.bmiHeader.biHeight = -self._h  # top-down DIB (row 0 = top of screen)
         bmi.bmiHeader.biPlanes = 1
         bmi.bmiHeader.biBitCount = 32
         bmi.bmiHeader.biCompression = BI_RGB
@@ -167,9 +191,17 @@ class BackdropCapturer:
         arr_type = ctypes.c_uint8 * byte_count
         self._buf = np.frombuffer(arr_type.from_address(self._bits.value), dtype=np.uint8).reshape((self._h, self._w, 4))
 
-    def capture(self, x: int, y: int, w: int, h: int):
+    def capture(
+        self,
+        x: int,
+        y: int,
+        w: int,
+        h: int,
+        lum_rect: Optional[Tuple[int, int, int, int]] = None,
+    ):
         """
         Capture physical screen rectangle (x, y, w, h).
+        Optionally compute average luminance ONLY within lum_rect=(rx, ry, rw, rh) inside the captured buffer.
         Returns (bgra_numpy_array, average_luminance_0_to_1).
         """
         self._ensure_surface(w, h)
@@ -177,11 +209,19 @@ class BackdropCapturer:
         gdi32.BitBlt(self._mem_dc, 0, 0, self._w, self._h, screen_dc, x, y, SRCCOPY)
         user32.ReleaseDC(0, screen_dc)
 
-        # Fast subsampled perceived luminance (BGRA order)
-        sample = self._buf[::8, ::8, :3]
-        if sample.size > 0:
-            # Y = 0.114*B + 0.587*G + 0.299*R
-            lum = float((sample[:, :, 0].mean() * 0.114 + sample[:, :, 1].mean() * 0.587 + sample[:, :, 2].mean() * 0.299) / 255.0)
+        if lum_rect is not None:
+            rx, ry, rw, rh = lum_rect
+            x0 = max(0, min(self._w - 1, rx))
+            y0 = max(0, min(self._h - 1, ry))
+            x1 = max(x0 + 1, min(self._w, rx + rw))
+            y1 = max(y0 + 1, min(self._h, ry + rh))
+            region = self._buf[y0:y1:4, x0:x1:4, :3]
+        else:
+            region = self._buf[::8, ::8, :3]
+
+        if region.size > 0:
+            # Perceived luminance (BGRA order): Y = 0.114*B + 0.587*G + 0.299*R
+            lum = float((region[:, :, 0].mean() * 0.114 + region[:, :, 1].mean() * 0.587 + region[:, :, 2].mean() * 0.299) / 255.0)
         else:
             lum = 0.2
         return self._buf, lum

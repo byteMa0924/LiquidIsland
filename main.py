@@ -55,13 +55,19 @@ def main():
             island.show()
 
     act_toggle.triggered.connect(toggle_vis)
+    act_snap = QAction("归位到顶部居中", menu)
+    act_snap.triggered.connect(lambda: (island.show(), island.snap_to_top_center()))
     act_quit = QAction("退出 LiquidIsland", menu)
     act_quit.triggered.connect(lambda: (island.close(), tray.hide(), app.quit()))
 
     menu.addAction(act_toggle)
+    menu.addAction(act_snap)
     menu.addSeparator()
     menu.addAction(act_quit)
     tray.setContextMenu(menu)
+    tray.activated.connect(
+        lambda reason: toggle_vis() if reason == QSystemTrayIcon.ActivationReason.Trigger else None
+    )
     tray.show()
 
     sys.exit(app.exec())
