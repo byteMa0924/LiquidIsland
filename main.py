@@ -5,6 +5,7 @@ Entry point + Multi-Monitor Manager + System Tray Icon.
 import json
 import os
 import sys
+import winreg
 from typing import Dict
 
 from PyQt6.QtCore import Qt
@@ -22,6 +23,39 @@ from PyQt6.QtWidgets import (
 
 from glass_widget import LiquidIslandWidget
 from media_service import SMTCWorker, VolumeController
+
+
+_AUTOSTART_REG_PATH = r"Software\Microsoft\Windows\CurrentVersion\Run"
+_AUTOSTART_VALUE_NAME = "LiquidIsland"
+
+
+def _autostart_command() -> str:
+    if getattr(sys, "frozen", False):
+        return f'"{os.path.abspath(sys.executable)}"'
+    return f'"{os.path.abspath(sys.executable)}" "{os.path.abspath(__file__)}"'
+
+
+def _is_autostart_enabled() -> bool:
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, _AUTOSTART_REG_PATH, 0, winreg.KEY_READ) as key:
+            val, _ = winreg.QueryValueEx(key, _AUTOSTART_VALUE_NAME)
+            return bool(str(val).strip())
+    except OSError:
+        return False
+
+
+def _set_autostart_enabled(enabled: bool):
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, _AUTOSTART_REG_PATH, 0, winreg.KEY_SET_VALUE) as key:
+            if enabled:
+                winreg.SetValueEx(key, _AUTOSTART_VALUE_NAME, 0, winreg.REG_SZ, _autostart_command())
+            else:
+                try:
+                    winreg.DeleteValue(key, _AUTOSTART_VALUE_NAME)
+                except FileNotFoundError:
+                    pass
+    except OSError:
+        pass
 
 
 def _settings_path() -> str:
@@ -281,6 +315,11 @@ def main():
     fps_menu.addAction(act_fps_60)
     fps_menu.addAction(act_fps_120)
 
+    act_autostart = QAction("开机自动启动", menu)
+    act_autostart.setCheckable(True)
+    act_autostart.setChecked(_is_autostart_enabled())
+    act_autostart.toggled.connect(_set_autostart_enabled)
+
     menu.addAction(act_toggle)
     menu.addAction(act_snap)
     menu.addAction(act_reset_size)
@@ -288,6 +327,8 @@ def main():
     menu.addMenu(fps_menu)
     menu.addSeparator()
     menu.addAction(lyric_size_action)
+    menu.addSeparator()
+    menu.addAction(act_autostart)
     menu.addSeparator()
     menu.addAction(act_quit)
     tray.setContextMenu(menu)

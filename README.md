@@ -19,9 +19,14 @@ Windows 11 液态玻璃灵动岛（iOS 26 Liquid Glass 风格），基于 **PyQt
 - **多屏自由多选、高刷帧率切换 & 局部截屏优化**：
   - 系统托盘右键支持「**显示屏幕（可多选）**」（可同时在笔记本与外接显示器显示、仅显示单屏、或全部隐藏，共用单套后台线程）。
   - 托盘支持「**动画帧率（静止 30 FPS）**」实时切换 **60 FPS / 120 FPS**（`PreciseTimer` 驱动高刷，完全静止待机自动降到 30 FPS）；配合 `GL_UNPACK_ROW_LENGTH` 局部截屏与局部纹理上传，120 FPS 运行下整机 CPU 占用仅约 ~0.5%。
-  - 托盘内联「**界面字号**（`8pt ~ 16pt`）」无极滑块实时等比缩放全界面文字与胶囊/卡片尺寸，自动持久化保存。
+  - 托盘内联「**界面字号**（`8pt ~ 16pt`）」无极滑块实时等比缩放全界面文字与胶囊/卡片尺寸，并内置「**开机自动启动**」开关，设置自动持久化保存。
 
-## 快速开始（Windows 10/11，Python 3.10+）
+## 快速开始（Windows 10/11）
+
+### 方式一：直接下载单文件版（推荐，无需安装 Python）
+前往右侧 **[Releases](https://github.com/byteMa0924/LiquidIsland/releases/latest)** 下载 **`LiquidIsland.exe`**，双击即可运行（无控制台黑框，支持右键托盘开启「开机自动启动」）。
+
+### 方式二：从源码运行（Python 3.10+）
 
 ```powershell
 git clone https://github.com/byteMa0924/LiquidIsland.git
@@ -31,7 +36,7 @@ cd LiquidIsland
 python -m venv .venv
 .\.venv\Scripts\pip.exe install -r requirements.txt
 
-# 启动（或直接双击 启动灵动岛.bat）
+# 启动
 .\.venv\Scripts\pythonw.exe main.py
 ```
 
@@ -48,7 +53,7 @@ python -m venv .venv
 | 拖近顶部正中央并松手 | 倒挂水滴浮现 → 两滴 Metaball 相融 → 弹簧吸回并泛起光学涟漪 |
 | 展开态点击封面或歌名 | 直接跳转网易云客户端该歌曲页面 |
 | 胶囊上滚动鼠标滚轮 | 呼出弹簧平滑音量条（支持点击静音、拖拽调节、耳机热插拔） |
-| 托盘右键菜单 | 多选显示屏幕、切换 60/120 FPS 帧率、调节全局界面字号、归位顶部、恢复默认卡片大小 |
+| 右键系统托盘图标 | 多选显示屏幕、切换 60/120 FPS 帧率、调节全局界面字号、开机自动启动、归位顶部、恢复默认卡片大小 |
 
 ## 致谢
 
