@@ -161,12 +161,19 @@ class BackdropCapturer:
         self._bits = ctypes.c_void_p()
         self._buf = None
 
+    @property
+    def stride_pixels(self) -> int:
+        return self._w
+
     def _ensure_surface(self, w: int, h: int):
-        if w == self._w and h == self._h and self._mem_dc:
+        # Grow-only surface prevents DIB reallocations when capturing varying sub-rects!
+        if self._mem_dc and w <= self._w and h <= self._h:
             return
+        new_w = max(self._w, w, 1)
+        new_h = max(self._h, h, 1)
         self.release()
-        self._w = max(1, w)
-        self._h = max(1, h)
+        self._w = new_w
+        self._h = new_h
 
         screen_dc = user32.GetDC(0)
         self._mem_dc = gdi32.CreateCompatibleDC(screen_dc)
@@ -200,24 +207,26 @@ class BackdropCapturer:
         lum_rect: Optional[Tuple[int, int, int, int]] = None,
     ):
         """
-        Capture physical screen rectangle (x, y, w, h).
-        Optionally compute average luminance ONLY within lum_rect=(rx, ry, rw, rh) inside the captured buffer.
+        Capture physical screen rectangle (x, y, w, h) into top-left (0, 0, w, h) of the reusable DIB.
+        Zero reallocation when (w, h) shrinks; caller reads stride via `stride_pixels` (GL_UNPACK_ROW_LENGTH).
         Returns (bgra_numpy_array, average_luminance_0_to_1).
         """
-        self._ensure_surface(w, h)
+        cw = max(1, int(w))
+        ch = max(1, int(h))
+        self._ensure_surface(cw, ch)
         screen_dc = user32.GetDC(0)
-        gdi32.BitBlt(self._mem_dc, 0, 0, self._w, self._h, screen_dc, x, y, SRCCOPY)
+        gdi32.BitBlt(self._mem_dc, 0, 0, cw, ch, screen_dc, x, y, SRCCOPY)
         user32.ReleaseDC(0, screen_dc)
 
         if lum_rect is not None:
             rx, ry, rw, rh = lum_rect
-            x0 = max(0, min(self._w - 1, rx))
-            y0 = max(0, min(self._h - 1, ry))
-            x1 = max(x0 + 1, min(self._w, rx + rw))
-            y1 = max(y0 + 1, min(self._h, ry + rh))
+            x0 = max(0, min(cw - 1, rx))
+            y0 = max(0, min(ch - 1, ry))
+            x1 = max(x0 + 1, min(cw, rx + rw))
+            y1 = max(y0 + 1, min(ch, ry + rh))
             region = self._buf[y0:y1:4, x0:x1:4, :3]
         else:
-            region = self._buf[::8, ::8, :3]
+            region = self._buf[0:ch:8, 0:cw:8, :3]
 
         if region.size > 0:
             # Perceived luminance (BGRA order): Y = 0.114*B + 0.587*G + 0.299*R

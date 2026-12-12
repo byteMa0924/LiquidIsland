@@ -82,6 +82,7 @@ def main():
     shared_vol = VolumeController()
     settings = _load_settings()
     lyric_size_state = {"val": max(8, min(16, int(settings.get("lyric_font_size", 10))))}
+    fps_state = {"val": 120 if int(settings.get("target_fps", 120)) >= 90 else 60}
     saved_ew = settings.get("exp_w")
     saved_eh = settings.get("exp_h")
     exp_size_state = {
@@ -118,6 +119,7 @@ def main():
                 lyric_font_size=lyric_size_state["val"],
                 exp_size=exp_size_state["val"],
                 on_exp_size_changed=on_exp_size_changed,
+                target_fps=fps_state["val"],
             )
             islands[name] = w
         return w
@@ -256,10 +258,34 @@ def main():
     act_reset_size = QAction("恢复默认卡片大小", menu)
     act_reset_size.triggered.connect(lambda: on_exp_size_changed(0.0, 0.0))
 
+    # Active animation FPS submenu (60 FPS vs 120 FPS; static idle auto-throttles to 30 FPS)
+    fps_menu = QMenu("动画帧率（静止 30 FPS）", menu)
+    act_fps_60 = QAction("60 FPS（均衡省电）", fps_menu)
+    act_fps_60.setCheckable(True)
+    act_fps_120 = QAction("120 FPS（高刷丝滑）", fps_menu)
+    act_fps_120.setCheckable(True)
+
+    def apply_fps(val: int):
+        fps_state["val"] = val
+        act_fps_60.setChecked(val == 60)
+        act_fps_120.setChecked(val == 120)
+        for isl in islands.values():
+            isl.set_target_fps(val)
+        settings["target_fps"] = val
+        _save_settings(settings)
+
+    act_fps_60.setChecked(fps_state["val"] == 60)
+    act_fps_120.setChecked(fps_state["val"] == 120)
+    act_fps_60.triggered.connect(lambda: apply_fps(60))
+    act_fps_120.triggered.connect(lambda: apply_fps(120))
+    fps_menu.addAction(act_fps_60)
+    fps_menu.addAction(act_fps_120)
+
     menu.addAction(act_toggle)
     menu.addAction(act_snap)
     menu.addAction(act_reset_size)
     menu.addMenu(screen_menu)
+    menu.addMenu(fps_menu)
     menu.addSeparator()
     menu.addAction(lyric_size_action)
     menu.addSeparator()

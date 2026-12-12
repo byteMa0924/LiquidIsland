@@ -565,8 +565,8 @@ class SMTCWorker:
                             self._ne_album_cache.pop(oldest_a, None)
                 if img_bytes:
                     self._ne_cover_cache[track_key] = img_bytes
-                    # Keep cache bounded
-                    if len(self._ne_cover_cache) > 40:
+                    # Keep cache bounded (12 HD covers max to keep RAM tight)
+                    if len(self._ne_cover_cache) > 12:
                         oldest = next(iter(self._ne_cover_cache))
                         if oldest != track_key:
                             self._ne_cover_cache.pop(oldest, None)
