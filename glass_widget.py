@@ -14,7 +14,7 @@ import os
 import time
 import urllib.parse
 from datetime import datetime
-from typing import Dict, Optional, Tuple
+from typing import Callable, Dict, Optional, Tuple
 
 import numpy as np
 from OpenGL.GL import (
@@ -81,6 +81,7 @@ from OpenGL.GL import (
 from PyQt6.QtCore import QPoint, QPointF, QRectF, Qt, QTimer
 from PyQt6.QtGui import (
     QColor,
+    QCursor,
     QFont,
     QFontMetrics,
     QGuiApplication,
@@ -122,73 +123,94 @@ uniform vec2 uRes;          // canvas logical size (px)
 uniform vec2 uPillSize;     // (width, height) in px
 uniform float uPillTop;     // top y offset inside canvas (px)
 uniform float uRadius;      // corner radius (px)
-uniform float uTension;     // docked notch blend: 1.0 = top-flush straight-side notch, 0.0 = floating 4-corner pill
+uniform float uTension;     // liquid surface tension fillet radius at top edge (px)
 uniform float uLum;         // backdrop average luminance under pill [0..1]
 uniform vec3 uAccent;       // subtle album art tint
 uniform float uAccentAmt;   // 0 in idle, ~0.18 when playing
 uniform vec2 uMouse;        // cursor position in canvas logical coords (px)
 uniform float uMouseActive; // 0..1 smooth mouse hover intensity
+uniform vec2 uDropPos;      // top-center snap droplet tip in canvas logical coords (px)
+uniform float uDropAmt;     // 0..1 metaball two-droplet liquid fusion strength
+uniform float uRipple;      // 0..1 post-merge subtle optical ripple & top-edge shimmer
 
-float sdBox(vec2 p, vec2 b) {
-    vec2 q = abs(p) - b;
-    return min(max(q.x, q.y), 0.0) + length(max(q, 0.0));
+// Polynomial smooth minimum for organic liquid surface-tension attachment
+float smin(float a, float b, float k) {
+    if (k <= 0.001) return min(a, b);
+    float h = clamp(0.5 + 0.5 * (b - a) / k, 0.0, 1.0);
+    return mix(b, a, h) - k * h * (1.0 - h);
 }
 
-// Per-corner rounded box: top corners use rTop, bottom corners use rBot
-float sdNotchBox(vec2 p, vec2 b, float rTop, float rBot) {
-    float rad = (p.y > 0.0) ? rBot : rTop;
-    vec2 q = abs(p) - b + vec2(rad);
-    return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - rad;
+float sdRoundBox(vec2 p, vec2 b, float r) {
+    vec2 q = abs(p) - b + vec2(r);
+    return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - r;
+}
+
+// Horizontal segment at y = yLine for top-bezel liquid meniscus
+float sdTopBezelAt(vec2 p, float cx, float halfSpan, float yLine) {
+    float dx = max(abs(p.x - cx) - halfSpan, 0.0);
+    float dy = max(p.y - yLine, 0.0);
+    return length(vec2(dx, dy)) - 0.9;
+}
+
+// Authentic hanging liquid teardrop SDF (bulbous circle tip + smooth surface-tension neck to ceiling)
+float sdHangingDrop(vec2 p, vec2 tipCenter, float r, float ceilingY) {
+    float dBall = length(p - tipCenter) - r;
+    float dCeil = sdTopBezelAt(p, tipCenter.x, r * 1.45, ceilingY);
+    return smin(dBall, dCeil, r * 1.35);
 }
 
 float mapSDF(vec2 p) {
     float cx = uRes.x * 0.5;
-    float docked = clamp(uTension, 0.0, 1.0);
-
-    // Floating 4-corner rounded pill (when detached from screen top)
-    vec2 floatCenter = vec2(cx, uPillTop + uPillSize.y * 0.5);
-    float dFloat = sdNotchBox(p - floatCenter, uPillSize * 0.5, uRadius, uRadius);
-    if (docked <= 0.001) {
-        return dFloat;
+    vec2 center = vec2(cx, uPillTop + uPillSize.y * 0.5);
+    float d = sdRoundBox(p - center, uPillSize * 0.5, uRadius);
+    if (uTension > 0.2) {
+        float dTop = sdTopBezelAt(p, cx, uPillSize.x * 0.5 + uTension * 0.65, 0.0);
+        d = smin(d, dTop, uTension);
     }
+    // Live two-droplet metaball coalescence when dragging near the top-center snap droplet!
+    if (uDropAmt > 0.01) {
+        float dropR = 7.0 + uDropAmt * 4.5;
+        float ceilY = uDropPos.y - (13.0 + uDropAmt * 7.0);
+        float dDrop = sdHangingDrop(p, uDropPos, dropR, ceilY);
+        float fuseK = 10.0 + uDropAmt * 24.0;
+        d = smin(d, dDrop, fuseK);
+    }
+    return d;
+}
 
-    // Graceful outward-sweeping elliptical S-curve notch:
-    // - Bottom-left & bottom-right: smooth 1/4-circle arcs (rBot)
-    // - Sides: clean vertical tangent (NO inward pinch!)
-    // - Top-left & top-right: wide elliptical flare (earW > earH) sweeping organically into y = 0
-    float hw = uPillSize.x * 0.5;
-    float h = uPillSize.y;
-    float earH = min(24.0, h * 0.47);
-    float earW = earH * 1.65;
-    float rBot = min(uRadius, max(8.0, h - earH - 1.5));
-    float topExt = 30.0;
-
-    float boxTop = uPillTop - topExt;
-    float boxBot = uPillTop + h;
-    vec2 boxSize = vec2(uPillSize.x, boxBot - boxTop);
-    vec2 boxCenter = vec2(cx, (boxTop + boxBot) * 0.5);
-    float dBody = sdNotchBox(p - boxCenter, boxSize * 0.5, 0.0, rBot);
-
-    // Outward elliptical flare = top strip [-(hw+earW), +(hw+earW)] x [-topExt, earH] MINUS ellipse at (hw+earW, earH)
-    float ax = abs(p.x - cx);
-    float y = p.y - uPillTop;
-    float stripH = earH + topExt;
-    float dStrip = sdBox(vec2(ax, y - (earH - topExt) * 0.5), vec2(hw + earW, stripH * 0.5));
-    vec2 eRad = vec2(earW, earH);
-    vec2 eNorm = vec2(ax - (hw + earW), y - earH) / eRad;
-    float k0 = length(eNorm);
-    float k1 = length(eNorm / eRad);
-    float dCut = (k0 > 0.0001) ? (k0 * (k0 - 1.0) / k1) : -min(earW, earH);
-    float dEar = max(dStrip, -dCut);
-    float dNotch = min(dBody, dEar);
-
-    return mix(dFloat, dNotch, docked);
+// Smooth optical refraction field SDF: corners are at least as round as the bezel depth
+// (eliminates all 45-degree faceted "gemstone" corner ridges inside large cards — Glisse / liquid-glass optics!)
+float mapFieldSDF(vec2 p, float fieldR) {
+    float cx = uRes.x * 0.5;
+    vec2 center = vec2(cx, uPillTop + uPillSize.y * 0.5);
+    float d = sdRoundBox(p - center, uPillSize * 0.5, fieldR);
+    if (uTension > 0.2) {
+        float dTop = sdTopBezelAt(p, cx, uPillSize.x * 0.5 + uTension * 0.65, 0.0);
+        d = smin(d, dTop, uTension);
+    }
+    if (uDropAmt > 0.01) {
+        float dropR = 7.0 + uDropAmt * 4.5;
+        float ceilY = uDropPos.y - (13.0 + uDropAmt * 7.0);
+        float dDrop = sdHangingDrop(p, uDropPos, dropR, ceilY);
+        float fuseK = 10.0 + uDropAmt * 24.0;
+        d = smin(d, dDrop, fuseK);
+    }
+    return d;
 }
 
 vec2 calcGrad(vec2 p) {
     float e = 1.25;
     float gx = mapSDF(p + vec2(e, 0.0)) - mapSDF(p - vec2(e, 0.0));
     float gy = mapSDF(p + vec2(0.0, e)) - mapSDF(p - vec2(0.0, e));
+    vec2 g = vec2(gx, gy);
+    float len = length(g);
+    return len > 0.0001 ? (g / len) : vec2(0.0, 1.0);
+}
+
+vec2 calcFieldGrad(vec2 p, float fieldR) {
+    float e = 1.5;
+    float gx = mapFieldSDF(p + vec2(e, 0.0), fieldR) - mapFieldSDF(p - vec2(e, 0.0), fieldR);
+    float gy = mapFieldSDF(p + vec2(0.0, e), fieldR) - mapFieldSDF(p - vec2(0.0, e), fieldR);
     vec2 g = vec2(gx, gy);
     float len = length(g);
     return len > 0.0001 ? (g / len) : vec2(0.0, 1.0);
@@ -209,6 +231,8 @@ void main() {
     // Soft outer contact shadow for clear separation over bright webpages
     if (d > 0.9) {
         float sh = exp(-d * 0.24) * mix(0.28, 0.16, uLum);
+        float topFade = mix(1.0, smoothstep(0.0, 5.0, p.y), smoothstep(0.0, 2.0, uTension));
+        sh *= topFade;
         if (sh < 0.004) discard;
         gl_FragColor = vec4(0.0, 0.0, 0.02, sh);
         return;
@@ -217,58 +241,93 @@ void main() {
     float insideAlpha = smoothstep(0.9, -0.85, d);
     float distIn = max(-d, 0.0);
 
-    // Optical glass rim zone: crystal clear & upright in center, gentle convex bend at rim
-    float rimW = min(uPillSize.y * 0.44, 24.0);
-    float edge = clamp(1.0 - distIn / rimW, 0.0, 1.0);
+    // True Apple water-droplet optical refraction (Glisse / bilalgursen/liquid-glass optics):
+    // 1) Smooth corner-ridge-free normal `way` using fieldR >= bezelW (zero faceted corner ridges!)
+    // 2) Spherical water-meniscus profile: pull = strength * (1 - sqrt((2 - x) * x))
+    // 3) Subtle whole-droplet crystal zoom (1.035x) so the ENTIRE surface feels like clear liquid lens
+    // 4) Continuous 5-tap spectral dispersion along the bend (silky prism shimmer, ZERO 3-color ghosting!)
+    float minHalf = min(uPillSize.x, uPillSize.y) * 0.5;
+    float bezelW = max(18.0, minHalf * 0.98);
+    float fieldR = minHalf;
+
+    vec2 pillCenter = vec2(uRes.x * 0.5, uPillTop + uPillSize.y * 0.5);
     vec2 grad = calcGrad(p);
+    vec2 way = calcFieldGrad(p, fieldR);
 
-    // Gentle convex lens magnification along rim (never folds/inverts image)
-    float lensCurve = pow(edge, 2.35);
-    vec2 refractShift = grad * lensCurve * 11.0;
+    float x = clamp(distIn / bezelW, 0.0, 1.0);
+    float meniscus = 1.0 - sqrt(max(0.0, (2.0 - x) * x));
+    float pullMax = 15.0 + smoothstep(20.0, 85.0, minHalf) * 14.0;
+    float pull = pullMax * meniscus;
 
-    // Subtle RGB chromatic dispersion (iOS 26 Liquid Glass prism shimmer)
-    vec2 pR = p - refractShift * 1.12;
-    vec2 pG = p - refractShift * 1.00;
-    vec2 pB = p - refractShift * 0.88;
+    // Whole-droplet optical water-lens zoom so even dead-center text shows clear liquid refraction
+    float zoom = 1.0 + 0.058 * (1.0 - 0.25 * x);
+    vec2 basePos = pillCenter + (p - pillCenter) / zoom - way * pull;
 
-    // Micro-softening along the bent rim only (keeps center transparent & sharp)
-    float blurPx = 0.40 + lensCurve * 1.25;
-    vec3 colCenter = vec3(
-        sampleBackdrop(pR).r,
-        sampleBackdrop(pG).g,
-        sampleBackdrop(pB).b
-    );
-    vec3 colBlur = (
-        sampleBackdrop(pG + vec2(blurPx, 0.0)) +
-        sampleBackdrop(pG - vec2(blurPx, 0.0)) +
-        sampleBackdrop(pG + vec2(0.0, blurPx)) +
-        sampleBackdrop(pG - vec2(0.0, blurPx))
-    ) * 0.25;
-    vec3 glass = mix(colCenter, colBlur, 0.20 + lensCurve * 0.26);
+    // Subtle post-merge optical water ripple radiating from top-center merge point
+    float rippleRing = 0.0;
+    float topKiss = 0.0;
+    if (uRipple > 0.001 && uRipple < 0.999) {
+        vec2 mergePt = vec2(uRes.x * 0.5, 4.0);
+        vec2 mVec = p - mergePt;
+        float mDist = length(mVec);
+        float ease = 1.0 - pow(1.0 - uRipple, 2.2);
+        float ringR = ease * (uPillSize.x * 0.62 + 32.0);
+        float fade = (1.0 - uRipple) * (1.0 - uRipple);
+        rippleRing = exp(-pow((mDist - ringR) / 14.0, 2.0)) * fade;
+        vec2 mDir = mDist > 0.001 ? (mVec / mDist) : vec2(0.0, 1.0);
+        basePos -= mDir * rippleRing * 4.2;
 
-    // Fresnel specular glints (top-left studio key light + subtle bounce)
-    float fresnel = pow(edge, 3.4);
+        float pulse = sin(min(1.0, uRipple * 1.35) * 3.14159) * (1.0 - uRipple);
+        topKiss = exp(-p.y * 0.14) * exp(-abs(p.x - uRes.x * 0.5) * 0.011) * pulse;
+    }
+
+    // 5-tap continuous spectral dispersion along the water meniscus (smooth rainbow refraction, no double-vision!)
+    vec2 spread = way * (pull * 0.14);
+    vec3 glass;
+    if (dot(spread, spread) >= 0.06) {
+        vec3 s0 = sampleBackdrop(basePos + spread);
+        vec3 s1 = sampleBackdrop(basePos + spread * 0.5);
+        vec3 s2 = sampleBackdrop(basePos);
+        vec3 s3 = sampleBackdrop(basePos - spread * 0.5);
+        vec3 s4 = sampleBackdrop(basePos - spread);
+        glass = vec3(
+            s0.r * 0.38 + s1.r * 0.42 + s2.r * 0.20,
+            s1.g * 0.22 + s2.g * 0.56 + s3.g * 0.22,
+            s2.b * 0.20 + s3.b * 0.42 + s4.b * 0.38
+        );
+    } else {
+        glass = sampleBackdrop(basePos);
+    }
+
+    // Pure water-droplet clarity (natural color — no gaudy gemstone over-saturation!)
+    float glassLuma = dot(glass, vec3(0.299, 0.587, 0.114));
+    glass = mix(vec3(glassLuma), glass, 1.06);
+
+    // Water-droplet Fresnel rim & smooth studio speculars (using ridge-free `way` normal!)
+    float rimEdge = clamp(1.0 - distIn / min(bezelW * 0.65, 26.0), 0.0, 1.0);
+    float fresnel = pow(rimEdge, 3.2);
     vec2 lightDir = normalize(vec2(-0.55, -0.83));
-    float specTop = pow(max(dot(-grad, lightDir), 0.0), 2.5) * fresnel;
-    float specBot = pow(max(dot(grad, lightDir), 0.0), 3.0) * fresnel * 0.52;
+    float specTop = pow(max(dot(-way, lightDir), 0.0), 2.8) * fresnel;
+    float specBot = pow(max(dot(way, lightDir), 0.0), 3.2) * fresnel * 0.48;
 
-    // Dynamic mouse-following glass caustic highlight along the rim
+    // Subtle mouse-following water sheen
     float mouseDist = length(p - uMouse);
-    float mouseGlow = exp(-mouseDist * 0.018) * (fresnel * 0.55 + 0.06) * uMouseActive;
+    float mouseGlow = exp(-mouseDist * 0.016) * (fresnel * 0.48 + 0.03) * uMouseActive;
 
-    // Hairline blown-glass edge highlight
-    float hairline = smoothstep(1.85, 0.0, distIn);
+    // Crisp hairline water-droplet rim highlight
+    float hairline = smoothstep(1.65, 0.0, distIn);
 
-    // Adaptive contrast veil (very subtle so it stays transparent, just enough for legibility)
-    vec3 veilCol = mix(vec3(0.06, 0.08, 0.14), vec3(0.95, 0.97, 1.0), 0.35);
-    glass = mix(glass, veilCol, mix(0.11, 0.07, uLum));
+    // Ultra-clean transparent water veil (keeps pure clear droplet look + legible white/dark text)
+    vec3 veilCol = mix(vec3(0.05, 0.07, 0.11), vec3(0.96, 0.98, 1.0), 0.36);
+    glass = mix(glass, veilCol, mix(0.09, 0.05, uLum));
 
-    // Faint album accent glow near rim when playing music
-    glass += uAccent * (fresnel * 0.24 + 0.03) * uAccentAmt;
+    // Faint album accent reflection only along outer water rim when playing
+    glass += uAccent * (fresnel * 0.18 + 0.015) * uAccentAmt;
 
-    // Add specular glints, mouse sheen & crisp glass rim
-    float rimStrength = mix(0.62, 0.48, uLum);
-    glass += vec3(1.0) * (specTop * 0.65 + specBot * 0.36 + hairline * rimStrength * 0.54 + mouseGlow * 0.38);
+    // Final pure-white water speculars & post-merge ripple shimmer
+    float rimStrength = mix(0.58, 0.44, uLum);
+    glass += vec3(1.0) * (specTop * 0.62 + specBot * 0.34 + hairline * rimStrength * 0.50 + mouseGlow * 0.34);
+    glass += vec3(0.84, 0.94, 1.0) * (rippleRing * 0.22 + topKiss * 0.32);
 
     // Subtle dark outer micro-outline on bright white backgrounds for razor-sharp edge
     float darkEdge = smoothstep(1.4, 0.0, distIn) * smoothstep(0.55, 0.92, uLum) * 0.17;
@@ -303,11 +362,292 @@ class Spring:
         return self.value
 
 
-class LiquidIslandWidget(QOpenGLWidget):
-    CANVAS_W = 548
-    CANVAS_H = 224
+DROP_FRAGMENT_SHADER_SRC = """
+#version 120
+varying vec2 vUv;
+
+uniform sampler2D uBackdrop;
+uniform vec2 uRes;
+uniform vec2 uTipPos;    // hanging droplet center (px)
+uniform float uDropR;    // bulbous droplet radius (px)
+uniform float uAlpha;    // overall fade-in/out [0..1]
+uniform float uLum;
+
+float smin(float a, float b, float k) {
+    if (k <= 0.001) return min(a, b);
+    float h = clamp(0.5 + 0.5 * (b - a) / k, 0.0, 1.0);
+    return mix(b, a, h) - k * h * (1.0 - h);
+}
+
+float sdTopBezel(vec2 p, float cx, float halfSpan) {
+    float dx = max(abs(p.x - cx) - halfSpan, 0.0);
+    float dy = max(p.y, 0.0);
+    return length(vec2(dx, dy)) - 0.8;
+}
+
+float mapDropSDF(vec2 p) {
+    // True pendant water droplet hanging from top bezel (y = 0)
+    float dBall = length(p - uTipPos) - uDropR;
+    float dCeil = sdTopBezel(p, uTipPos.x, uDropR * 1.5);
+    return smin(dBall, dCeil, uDropR * 1.4);
+}
+
+vec2 calcGrad(vec2 p) {
+    float e = 1.1;
+    vec2 g = vec2(
+        mapDropSDF(p + vec2(e, 0.0)) - mapDropSDF(p - vec2(e, 0.0)),
+        mapDropSDF(p + vec2(0.0, e)) - mapDropSDF(p - vec2(0.0, e))
+    );
+    float len = length(g);
+    return len > 0.0001 ? (g / len) : vec2(0.0, 1.0);
+}
+
+vec3 sampleBackdrop(vec2 pxPos) {
+    vec2 uv = clamp(pxPos / uRes, vec2(0.002), vec2(0.998));
+    return texture2D(uBackdrop, uv).rgb;
+}
+
+void main() {
+    if (uAlpha <= 0.01 || uDropR <= 0.5) discard;
+    vec2 p = vec2(vUv.x * uRes.x, (1.0 - vUv.y) * uRes.y);
+    float d = mapDropSDF(p);
+
+    if (d > 0.9) {
+        float sh = exp(-d * 0.28) * mix(0.26, 0.14, uLum) * smoothstep(0.0, 4.0, p.y) * uAlpha;
+        if (sh < 0.004) discard;
+        gl_FragColor = vec4(0.0, 0.0, 0.02, sh);
+        return;
+    }
+
+    float insideAlpha = smoothstep(0.9, -0.85, d) * uAlpha;
+    float distIn = max(-d, 0.0);
+    float rimW = max(4.0, uDropR * 0.95);
+    float edge = clamp(1.0 - distIn / rimW, 0.0, 1.0);
+    vec2 grad = calcGrad(p);
+
+    // Spherical droplet optical refraction + subtle RGB dispersion
+    float lens = pow(edge, 2.0);
+    vec2 shift = grad * lens * 8.5;
+    vec3 col = vec3(
+        sampleBackdrop(p - shift * 1.14).r,
+        sampleBackdrop(p - shift).g,
+        sampleBackdrop(p - shift * 0.86).b
+    );
+
+    float fresnel = pow(edge, 2.8);
+    vec2 lightDir = normalize(vec2(-0.55, -0.83));
+    float specTop = pow(max(dot(-grad, lightDir), 0.0), 2.4) * fresnel;
+    float specBot = pow(max(dot(grad, lightDir), 0.0), 3.0) * fresnel * 0.65;
+    float hairline = smoothstep(1.6, 0.0, distIn);
+
+    vec3 veilCol = mix(vec3(0.08, 0.12, 0.20), vec3(0.95, 0.98, 1.0), 0.40);
+    col = mix(col, veilCol, mix(0.12, 0.08, uLum));
+    col += vec3(0.65, 0.88, 1.0) * (fresnel * 0.28 + 0.04);
+    col += vec3(1.0) * (specTop * 0.72 + specBot * 0.45 + hairline * 0.45);
+
+    gl_FragColor = vec4(clamp(col, 0.0, 1.0), insideAlpha);
+}
+"""
+
+
+class TopSnapDropIndicator(QOpenGLWidget):
+    """
+    Authentic hanging Liquid Glass teardrop at top-center of the active monitor.
+    Only appears when the dragged island approaches close to the top-center magnetic zone,
+    leaning slightly toward the island before seamlessly handing off to two-droplet metaball fusion.
+    """
+
+    CANVAS_W = 140
+    CANVAS_H = 68
 
     def __init__(self):
+        super().__init__()
+        self.setWindowFlags(
+            Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowStaysOnTopHint
+            | Qt.WindowType.Tool
+            | Qt.WindowType.WindowTransparentForInput
+            | Qt.WindowType.NoDropShadowWindowHint
+        )
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+        self.setFixedSize(self.CANVAS_W, self.CANVAS_H)
+
+        self._program = 0
+        self._vbo = 0
+        self._tex = 0
+        self._tex_w = 0
+        self._tex_h = 0
+        self._a_pos_loc = -1
+        self._uniforms: Dict[str, int] = {}
+        self._capturer = BackdropCapturer()
+
+        self._r_spring = Spring(0.5, stiffness=260.0, damping=21.0)
+        self._y_spring = Spring(2.0, stiffness=260.0, damping=21.0)
+        self._x_spring = Spring(self.CANVAS_W * 0.5, stiffness=220.0, damping=22.0)
+        self._alpha_spring = Spring(0.0, stiffness=240.0, damping=22.0)
+        self._lum_smooth = 0.25
+        self._active = False
+        self._last_ts = time.monotonic()
+
+        self._timer = QTimer(self)
+        self._timer.timeout.connect(self._on_tick)
+
+    def show_on_screen(self, screen, proximity: float, lean_x: float = 0.0, handoff_fade: float = 1.0):
+        """Show hanging teardrop at top-center of `screen` with proximity [0..1] and subtle X lean."""
+        if screen is None:
+            return
+        geo = screen.geometry()
+        x = geo.x() + (geo.width() - self.CANVAS_W) // 2
+        y = geo.y()
+        if self.pos() != QPoint(x, y):
+            self.move(x, y)
+
+        p = max(0.0, min(1.0, proximity))
+        self._active = True
+        self._r_spring.target = 5.5 + p * 5.8
+        self._y_spring.target = 10.0 + p * 14.0
+        self._x_spring.target = self.CANVAS_W * 0.5 + max(-18.0, min(18.0, lean_x * 0.18))
+        self._alpha_spring.target = max(0.0, min(1.0, (0.35 + p * 0.65) * handoff_fade))
+
+        if not self.isVisible():
+            self._last_ts = time.monotonic()
+            self.show()
+            exclude_window_from_capture(int(self.winId()))
+        if not self._timer.isActive():
+            self._timer.start(16)
+
+    def dismiss(self):
+        self._active = False
+        self._r_spring.target = 0.5
+        self._y_spring.target = 2.0
+        self._x_spring.target = self.CANVAS_W * 0.5
+        self._alpha_spring.target = 0.0
+        if self.isVisible() and not self._timer.isActive():
+            self._timer.start(16)
+
+    def closeEvent(self, event):
+        self._timer.stop()
+        self._capturer.release()
+        super().closeEvent(event)
+
+    def _on_tick(self):
+        now = time.monotonic()
+        dt = min(now - self._last_ts, 0.05)
+        self._last_ts = now
+        self._r_spring.step(dt)
+        self._y_spring.step(dt)
+        self._x_spring.step(dt)
+        self._alpha_spring.step(dt)
+
+        if not self._active and self._alpha_spring.value <= 0.02:
+            self._timer.stop()
+            self.hide()
+            return
+        self.update()
+
+    def initializeGL(self):
+        glClearColor(0.0, 0.0, 0.0, 0.0)
+        glEnable(GL_BLEND)
+        glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA)
+
+        vs = self._compile(VERTEX_SHADER_SRC, GL_VERTEX_SHADER)
+        fs = self._compile(DROP_FRAGMENT_SHADER_SRC, GL_FRAGMENT_SHADER)
+        self._program = glCreateProgram()
+        glAttachShader(self._program, vs)
+        glAttachShader(self._program, fs)
+        glLinkProgram(self._program)
+        if not glGetProgramiv(self._program, GL_LINK_STATUS):
+            raise RuntimeError(glGetProgramInfoLog(self._program).decode())
+        glDeleteShader(vs)
+        glDeleteShader(fs)
+
+        self._a_pos_loc = glGetAttribLocation(self._program, "aPos")
+        for name in ("uBackdrop", "uRes", "uTipPos", "uDropR", "uAlpha", "uLum"):
+            self._uniforms[name] = glGetUniformLocation(self._program, name)
+
+        quad = np.array([-1.0, -1.0, 1.0, -1.0, -1.0, 1.0, 1.0, 1.0], dtype=np.float32)
+        self._vbo = glGenBuffers(1)
+        glBindBuffer(GL_ARRAY_BUFFER, self._vbo)
+        glBufferData(GL_ARRAY_BUFFER, quad.nbytes, quad, GL_STATIC_DRAW)
+
+        self._tex = glGenTextures(1)
+        glBindTexture(GL_TEXTURE_2D, self._tex)
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR)
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR)
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE)
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE)
+
+    @staticmethod
+    def _compile(src: str, stype: int) -> int:
+        s = glCreateShader(stype)
+        glShaderSource(s, src)
+        glCompileShader(s)
+        if not glGetShaderiv(s, GL_COMPILE_STATUS):
+            raise RuntimeError(glGetShaderInfoLog(s).decode())
+        return s
+
+    def paintGL(self):
+        win_rect = get_window_physical_rect(int(self.winId()))
+        dpr = self.devicePixelRatioF()
+        if win_rect is not None:
+            phys_x, phys_y, phys_w, phys_h = win_rect
+        else:
+            phys_x = int(round(self.x() * dpr))
+            phys_y = int(round(self.y() * dpr))
+            phys_w = int(round(self.CANVAS_W * dpr))
+            phys_h = int(round(self.CANVAS_H * dpr))
+
+        bgra, lum = self._capturer.capture(phys_x, phys_y, phys_w, phys_h)
+        self._lum_smooth += (lum - self._lum_smooth) * 0.2
+
+        glViewport(0, 0, phys_w, phys_h)
+        glClearColor(0.0, 0.0, 0.0, 0.0)
+        glClear(GL_COLOR_BUFFER_BIT)
+
+        glActiveTexture(GL_TEXTURE0)
+        glBindTexture(GL_TEXTURE_2D, self._tex)
+        if phys_w != self._tex_w or phys_h != self._tex_h:
+            self._tex_w, self._tex_h = phys_w, phys_h
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, phys_w, phys_h, 0, GL_BGRA, GL_UNSIGNED_BYTE, bgra)
+        else:
+            glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, phys_w, phys_h, GL_BGRA, GL_UNSIGNED_BYTE, bgra)
+
+        glEnable(GL_BLEND)
+        glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA)
+        glUseProgram(self._program)
+
+        glUniform1i(self._uniforms["uBackdrop"], 0)
+        glUniform2f(self._uniforms["uRes"], float(self.CANVAS_W), float(self.CANVAS_H))
+        glUniform2f(self._uniforms["uTipPos"], float(self._x_spring.value), float(self._y_spring.value))
+        glUniform1f(self._uniforms["uDropR"], float(max(0.5, self._r_spring.value)))
+        glUniform1f(self._uniforms["uAlpha"], float(max(0.0, min(1.0, self._alpha_spring.value))))
+        glUniform1f(self._uniforms["uLum"], float(self._lum_smooth))
+
+        glBindBuffer(GL_ARRAY_BUFFER, self._vbo)
+        glEnableVertexAttribArray(self._a_pos_loc)
+        glVertexAttribPointer(self._a_pos_loc, 2, GL_FLOAT, GL_FALSE, 0, ctypes.c_void_p(0))
+        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4)
+
+        glUseProgram(0)
+        glBindBuffer(GL_ARRAY_BUFFER, 0)
+        glBindTexture(GL_TEXTURE_2D, 0)
+
+
+class LiquidIslandWidget(QOpenGLWidget):
+    CANVAS_W = 568
+    CANVAS_H = 510
+
+    def __init__(
+        self,
+        smtc: Optional[SMTCWorker] = None,
+        vol_ctrl: Optional[VolumeController] = None,
+        target_screen=None,
+        lyric_font_size: int = 10,
+        exp_size: Optional[Tuple[float, float]] = None,
+        on_exp_size_changed: Optional[Callable[[float, float], None]] = None,
+    ):
         super().__init__()
         self.setWindowFlags(
             Qt.WindowType.FramelessWindowHint
@@ -329,29 +669,32 @@ class LiquidIslandWidget(QOpenGLWidget):
         self._a_pos_loc = -1
         self._uniforms: Dict[str, int] = {}
 
-        # Services
+        # Services (supports sharing a single SMTCWorker + VolumeController across multiple monitors)
         self._capturer = BackdropCapturer()
-        self._smtc = SMTCWorker()
-        self._vol_ctrl = VolumeController()
+        self._owns_smtc = smtc is None
+        self._smtc = smtc if smtc is not None else SMTCWorker()
+        self._vol_ctrl = vol_ctrl if vol_ctrl is not None else VolumeController()
 
         # Pre-cached fonts (avoids per-frame QFont allocations)
         self._font_clock = QFont("Segoe UI Variable Display", 11, QFont.Weight.DemiBold)
         self._font_clock.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing, 0.8)
         self._font_clock_sub = QFont("Microsoft YaHei UI", 9, QFont.Weight.Medium)
-        self._font_lyric_pill = QFont("Microsoft YaHei UI", 10, QFont.Weight.DemiBold)
         self._font_title = QFont("Microsoft YaHei UI", 11, QFont.Weight.Bold)
         self._font_artist = QFont("Microsoft YaHei UI", 9, QFont.Weight.Normal)
-        self._font_lyric_cur = QFont("Microsoft YaHei UI", 9, QFont.Weight.DemiBold)
-        self._font_lyric_nxt = QFont("Microsoft YaHei UI", 8, QFont.Weight.Normal)
         self._font_time = QFont("Cascadia Mono", 8)
         self._font_vol = QFont("Segoe UI Variable Display", 9, QFont.Weight.DemiBold)
+        self._lyric_font_size = 10
+        self._font_lyric_pill = QFont("Microsoft YaHei UI", 10, QFont.Weight.DemiBold)
+        self._font_lyric_cur = QFont("Microsoft YaHei UI", 9, QFont.Weight.DemiBold)
+        self._font_lyric_nxt = QFont("Microsoft YaHei UI", 8, QFont.Weight.Normal)
+        self.set_lyric_font_size(lyric_font_size)
 
         # State & Springs
         self._w_spring = Spring(110.0, stiffness=260.0, damping=25.0)
         self._h_spring = Spring(31.0, stiffness=260.0, damping=25.0)
         self._top_spring = Spring(0.0, stiffness=240.0, damping=24.0)
         self._r_spring = Spring(15.5, stiffness=260.0, damping=25.0)
-        self._tension_spring = Spring(1.0, stiffness=240.0, damping=24.0)
+        self._tension_spring = Spring(13.5, stiffness=220.0, damping=23.0)
 
         # UI layer blend springs for silky cross-fade
         self._expand_spring = Spring(0.0, stiffness=230.0, damping=24.0)
@@ -364,7 +707,7 @@ class LiquidIslandWidget(QOpenGLWidget):
 
         # Media & Cover Cache (pre-rounded QPixmaps keyed by (size, radius))
         self._media = MediaState()
-        self._cover_key = ""
+        self._cover_key = ("", "")
         self._cover_pixmap: Optional[QPixmap] = None
         self._cover_rounded_cache: Dict[Tuple[int, int], QPixmap] = {}
         self._accent_rgb = (0.35, 0.72, 1.0)
@@ -380,8 +723,10 @@ class LiquidIslandWidget(QOpenGLWidget):
         self._vol_display_spring = Spring(0.0 if self._vol_muted else self._vol_level, stiffness=300.0, damping=28.0)
         self._vol_show_until = 0.0
 
-        # Docking & Free Dragging state
+        # Docking, Multi-Monitor & Free Dragging state
         self._docked = True
+        self._target_screen_name: Optional[str] = target_screen.name() if target_screen is not None else None
+        self._snap_indicator = TopSnapDropIndicator()
         self._drag_pending = False
         self._dragging = False
         self._drag_was_expanded = False
@@ -389,15 +734,41 @@ class LiquidIslandWidget(QOpenGLWidget):
         self._drag_press_global = QPoint()
         self._drag_win_start = QPoint()
 
+        # Two-droplet metaball fusion + smooth magnetic glide + post-merge ripple state
+        self._drop_pos = QPointF(self.CANVAS_W * 0.5, 10.0)
+        self._drop_amt_spring = Spring(0.0, stiffness=240.0, damping=22.0)
+        self._merge_ripple_t = 1.0  # 1.0 = idle; resets to 0.0 on merge to play 0.68s ripple
+        self._snap_pending = False
+        self._snap_target_pos = QPoint()
+        self._snap_target_screen = None
+        self._snap_gliding = False
+        self._glide_x = Spring(0.0, stiffness=210.0, damping=21.0)
+        self._glide_y = Spring(0.0, stiffness=210.0, damping=21.0)
+
         # Scrubbing state (progress bar & volume bar)
         self._scrubbing_prog = False
         self._scrub_frac = 0.0
         self._last_seek_send_ts = 0.0
         self._scrubbing_vol = False
 
+        # Stepless 4-corner card resize state
+        self._custom_exp_w: Optional[float] = float(exp_size[0]) if exp_size else None
+        self._custom_exp_h: Optional[float] = float(exp_size[1]) if exp_size else None
+        self._on_exp_size_changed = on_exp_size_changed
+        self._resizing_corner = ""
+        self._hover_corner = ""
+        self._resize_press_pos = QPointF()
+        self._resize_start_w = 418.0
+        self._resize_start_h = 164.0
+
+        # Click-to-expand & click-outside-to-collapse state
+        self._expanded = False
+        self._idle_expanded = False
+        self._press_to_expand = False
+        self._prev_mouse_btn_down = False
+
         # Hover & Mouse state
         self._hovered = False
-        self._hover_leave_ts = 0.0
         self._mouse_pos = QPointF(self.CANVAS_W * 0.5, 20.0)
         self._hover_btn = ""
         self._hover_prog = False
@@ -418,6 +789,8 @@ class LiquidIslandWidget(QOpenGLWidget):
         self._title_rect = QRectF()
         self._vol_speaker_rect = QRectF()
         self._vol_bar_rect = QRectF()
+        self._card_vol_speaker_rect = QRectF()
+        self._card_vol_bar_rect = QRectF()
 
         # Position centered at top of primary screen & watch screen geometry changes
         self.snap_to_top_center()
@@ -438,31 +811,101 @@ class LiquidIslandWidget(QOpenGLWidget):
         self._fs_timer.timeout.connect(self._check_system_state)
         self._fs_timer.start(180)
 
+    def set_expanded_size(self, w: Optional[float], h: Optional[float]):
+        """Set custom stepless expanded card size (None resets to default compact card)."""
+        if w is None or h is None:
+            self._custom_exp_w = None
+            self._custom_exp_h = None
+        else:
+            self._custom_exp_w = max(300.0, min(480.0, float(w)))
+            self._custom_exp_h = max(156.0, min(440.0, float(h)))
+        self.update()
+
+    def set_lyric_font_size(self, size_pt: int):
+        """Scale ALL UI fonts proportionally (8..16pt) across clock, date, title, artist, album, lyrics & volume."""
+        sz = max(8, min(16, int(size_pt)))
+        self._lyric_font_size = sz
+        self._font_clock = QFont("Segoe UI Variable Display", sz + 1, QFont.Weight.DemiBold)
+        self._font_clock.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing, 0.8)
+        self._font_clock_sub = QFont("Microsoft YaHei UI", max(8, sz - 1), QFont.Weight.Medium)
+        self._font_lyric_pill = QFont("Microsoft YaHei UI", sz, QFont.Weight.DemiBold)
+        self._font_title = QFont("Microsoft YaHei UI", sz + 1, QFont.Weight.Bold)
+        self._font_artist = QFont("Microsoft YaHei UI", max(8, sz - 1), QFont.Weight.Normal)
+        self._font_lyric_cur = QFont("Microsoft YaHei UI", max(8, sz - 1), QFont.Weight.DemiBold)
+        self._font_lyric_nxt = QFont("Microsoft YaHei UI", max(7, sz - 2), QFont.Weight.Normal)
+        self._font_time = QFont("Cascadia Mono", max(7, sz - 2))
+        self._font_vol = QFont("Segoe UI Variable Display", max(8, sz - 1), QFont.Weight.DemiBold)
+        self.update()
+
+    def _find_target_screen(self):
+        screens = QGuiApplication.screens()
+        if self._target_screen_name:
+            for sc in screens:
+                if sc.name() == self._target_screen_name:
+                    return sc
+        return self.screen() or QGuiApplication.primaryScreen()
+
+    def current_screen_name(self) -> str:
+        sc = self._find_target_screen()
+        return sc.name() if sc else ""
+
+    def move_to_screen(self, screen):
+        """Explicitly switch and dock the island onto the chosen monitor."""
+        if screen is None:
+            return
+        self._target_screen_name = screen.name()
+        self.snap_to_top_center(screen)
+        if not self.isVisible():
+            self.show()
+
     def _on_screen_changed(self, *_args):
         if self._docked:
-            self.snap_to_top_center()
+            self.snap_to_top_center(self._find_target_screen())
 
-    def snap_to_top_center(self, screen=None):
-        """Dock the island cleanly at top-center of the given (or current/primary) monitor."""
-        sc = screen or self.screen() or QGuiApplication.primaryScreen()
+    def _trigger_merge_ripple(self):
+        """Play subtle optical ripple + top-seam shimmer + gentle elastic settle on dock."""
+        self._merge_ripple_t = 0.0
+        self._w_spring.vel += 120.0
+        self._h_spring.vel -= 42.0
+
+    def snap_to_top_center(self, screen=None, with_ripple: bool = False):
+        """Dock the island cleanly at top-center of the given (or chosen/current/primary) monitor."""
+        sc = screen or self._find_target_screen()
         if sc:
+            self._target_screen_name = sc.name()
             geo = sc.geometry()
             x = geo.x() + (geo.width() - self.CANVAS_W) // 2
             y = geo.y()
             self._docked = True
             self.move(x, y)
+            if with_ripple:
+                self._trigger_merge_ripple()
 
     def showEvent(self, event):
         super().showEvent(event)
         if self._docked:
-            self.snap_to_top_center()
+            self.snap_to_top_center(self._find_target_screen())
         # Exclude our window from BitBlt desktop capture so refraction is 100% live & loop-free!
         exclude_window_from_capture(int(self.winId()))
+        if not self._timer.isActive():
+            self._last_frame_ts = time.monotonic()
+            self._timer.start(16)
+        if not self._fs_timer.isActive():
+            self._fs_timer.start(180)
+
+    def hideEvent(self, event):
+        self._snap_indicator.dismiss()
+        if not self._fullscreen_hidden:
+            self._timer.stop()
+            self._fs_timer.stop()
+        super().hideEvent(event)
 
     def closeEvent(self, event):
         self._timer.stop()
         self._fs_timer.stop()
-        self._smtc.stop()
+        self._snap_indicator.close()
+        if self._owns_smtc:
+            self._smtc.stop()
         self._capturer.release()
         super().closeEvent(event)
 
@@ -487,6 +930,7 @@ class LiquidIslandWidget(QOpenGLWidget):
         for name in (
             "uBackdrop", "uRes", "uPillSize", "uPillTop", "uRadius",
             "uTension", "uLum", "uAccent", "uAccentAmt", "uMouse", "uMouseActive",
+            "uDropPos", "uDropAmt", "uRipple",
         ):
             self._uniforms[name] = glGetUniformLocation(self._program, name)
 
@@ -539,9 +983,10 @@ class LiquidIslandWidget(QOpenGLWidget):
                 self._vol_show_until = time.monotonic() + 2.2
 
     def _update_cover_cache(self, media: MediaState):
-        if media.track_key == self._cover_key:
+        cache_key = (media.track_key, media.thumbnail_sig)
+        if cache_key == self._cover_key:
             return
-        self._cover_key = media.track_key
+        self._cover_key = cache_key
         self._cover_pixmap = None
         self._cover_rounded_cache.clear()
         self._accent_rgb = (0.35, 0.72, 1.0)
@@ -558,13 +1003,17 @@ class LiquidIslandWidget(QOpenGLWidget):
 
     def _get_rounded_cover(self, size: int, radius: float) -> QPixmap:
         """Return pre-rendered rounded cover QPixmap (cached — zero per-frame CPU scaling!)."""
-        key = (size, int(round(radius * 10)))
+        # Quantize large cover sizes slightly during stepless resize to keep cache tiny & fast
+        q_size = size if size <= 72 else max(72, int(round(size / 4.0) * 4))
+        key = (q_size, int(round(radius * 10)))
         cached = self._cover_rounded_cache.get(key)
         if cached is not None:
             return cached
+        if len(self._cover_rounded_cache) > 10:
+            self._cover_rounded_cache.clear()
 
         dpr = 2
-        px = size * dpr
+        px = q_size * dpr
         out = QPixmap(px, px)
         out.fill(Qt.GlobalColor.transparent)
         out.setDevicePixelRatio(dpr)
@@ -572,7 +1021,7 @@ class LiquidIslandWidget(QOpenGLWidget):
         p = QPainter(out)
         p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
-        rect = QRectF(0, 0, size, size)
+        rect = QRectF(0, 0, q_size, q_size)
         path = QPainterPath()
         path.addRoundedRect(rect, radius, radius)
         p.setClipPath(path)
@@ -610,64 +1059,107 @@ class LiquidIslandWidget(QOpenGLWidget):
         self._media = self._smtc.get_state()
         self._update_cover_cache(self._media)
 
-        # Determine active target mode
-        vol_active = now < self._vol_show_until or self._scrubbing_vol
+        # Collapse expanded media card when user clicks anywhere OUTSIDE it (works across all apps/monitors)
+        if not self._media.active:
+            self._expanded = False
+        if self._expanded:
+            l_down = bool(ctypes.windll.user32.GetAsyncKeyState(0x01) & 0x8000)
+            r_down = bool(ctypes.windll.user32.GetAsyncKeyState(0x02) & 0x8000)
+            btn_down = l_down or r_down
+            if btn_down and not self._prev_mouse_btn_down:
+                if not self._dragging and not self._resizing_corner and not self._scrubbing_prog and not self._scrubbing_vol:
+                    gpos = QCursor.pos()
+                    pill_now = self._pill_rect().adjusted(-10, -10, 10, 10)
+                    top_left = self.mapToGlobal(pill_now.topLeft().toPoint())
+                    bot_right = self.mapToGlobal(pill_now.bottomRight().toPoint())
+                    inside_card = (
+                        top_left.x() <= gpos.x() <= bot_right.x()
+                        and top_left.y() <= gpos.y() <= bot_right.y()
+                    )
+                    if not inside_card:
+                        self._expanded = False
+            self._prev_mouse_btn_down = btn_down
+        else:
+            self._prev_mouse_btn_down = False
+
+        # Determine active target mode (strictly click-to-expand, NEVER hover-to-expand!)
+        vol_active = (now < self._vol_show_until or self._scrubbing_vol) and not (self._expanded and self._media.active)
         has_media_playing = self._media.active and self._media.is_playing
-        # Keep expanded card open throughout dragging if it was expanded!
-        want_expand = (
-            (self._hovered or self._scrubbing_prog or (self._dragging and self._drag_was_expanded))
-            and self._media.active
-        )
+        want_expand = self._expanded and self._media.active
 
-        # Grace delay when mouse leaves before collapsing
-        if not self._hovered and not self._scrubbing_prog and not self._dragging and self._hover_leave_ts > 0 and (now - self._hover_leave_ts) < 0.24:
-            if self._media.active:
-                want_expand = True
+        # Smooth magnetic spring glide into top-center after releasing inside the fusion zone
+        if self._snap_gliding:
+            gx = self._glide_x.step(dt)
+            gy = self._glide_y.step(dt)
+            self.move(int(round(gx)), int(round(gy)))
+            dist_left = math.hypot(gx - self._glide_x.target, gy - self._glide_y.target)
+            if dist_left < 1.2 and abs(self._glide_x.vel) < 8.0 and abs(self._glide_y.vel) < 8.0:
+                self.move(self._snap_target_pos)
+                self._snap_gliding = False
+                self._docked = True
+                self._drop_amt_spring.target = 0.0
+                self._snap_indicator.dismiss()
+                self._trigger_merge_ripple()
 
-        float_top = 0.0 if self._docked else 14.0
-        dock_target = 1.0 if self._docked else 0.0
+        if self._merge_ripple_t < 1.0:
+            self._merge_ripple_t = min(1.0, self._merge_ripple_t + dt / 0.68)
+
+        float_top = 0.0 if self._docked else 34.0
+
+        font_delta = max(0, self._lyric_font_size - 10)
 
         if vol_active and not (want_expand and not self._scrubbing_vol):
-            # Mode 4: Volume Liquid Pill
-            self._w_spring.target = 252.0
-            self._h_spring.target = 38.0
+            # Mode 4: Volume Liquid Pill (scales gently with global UI font size)
+            vh = 38.0 + font_delta * 1.5
+            self._w_spring.target = 252.0 + font_delta * 8.0
+            self._h_spring.target = vh
             self._top_spring.target = float_top
-            self._r_spring.target = 19.0
-            self._tension_spring.target = dock_target
+            self._r_spring.target = vh * 0.5
+            self._tension_spring.target = 14.0 if self._docked else 0.0
             self._expand_spring.target = 0.0
             self._vol_spring.target = 1.0
             self._media_spring.target = 0.0
             self._idle_hover_spring.target = 0.0
         elif want_expand:
-            # Mode 3: Expanded Media Glass Card
-            self._w_spring.target = 418.0
-            self._h_spring.target = 164.0
-            self._top_spring.target = float_top
-            self._r_spring.target = 28.0
-            self._tension_spring.target = dock_target
+            # Mode 3: Expanded Media Glass Card — detaches cleanly into a 4-corner rounded floating card!
+            extra_h = font_delta * 8.5
+            default_w = min(480.0, 418.0 + font_delta * 12.0)
+            default_h = min(230.0, 164.0 + extra_h)
+            target_w = self._custom_exp_w if self._custom_exp_w is not None else default_w
+            target_h = self._custom_exp_h if self._custom_exp_h is not None else default_h
+            self._w_spring.target = target_w
+            self._h_spring.target = target_h
+            self._top_spring.target = 8.0 if self._docked else 34.0
+            self._r_spring.target = 28.0 if target_h < 250.0 else 32.0
+            self._tension_spring.target = 0.0
             self._expand_spring.target = 1.0
             self._vol_spring.target = 0.0
             self._media_spring.target = 0.0
             self._idle_hover_spring.target = 0.0
         elif has_media_playing:
             # Mode 2: Playing Collapsed (Cover + Synced Scrolling Lyrics + Equalizer)
-            self._w_spring.target = 348.0
-            self._h_spring.target = 38.0
+            extra_pill_h = max(0, self._lyric_font_size - 11) * 2.5
+            extra_pill_w = font_delta * 16.0
+            ph = 38.0 + extra_pill_h
+            self._w_spring.target = min(468.0, 348.0 + extra_pill_w)
+            self._h_spring.target = ph
             self._top_spring.target = float_top
-            self._r_spring.target = 19.0
-            self._tension_spring.target = dock_target
+            self._r_spring.target = ph * 0.5
+            self._tension_spring.target = 14.5 if self._docked else 0.0
             self._expand_spring.target = 0.0
             self._vol_spring.target = 0.0
             self._media_spring.target = 1.0
             self._idle_hover_spring.target = 0.0
         else:
-            # Mode 1: Idle Liquid Glass Clock Pill (keeps expanded size while hovered or dragging)
+            # Mode 1: Idle Liquid Glass Clock Pill (hover expands to show date/weekday; scales with UI font size)
             idle_hov = self._hovered or self._dragging
-            self._w_spring.target = 176.0 if idle_hov else 110.0
-            self._h_spring.target = 36.0 if idle_hov else 31.0
+            ih = (36.0 + font_delta * 2.2) if idle_hov else (31.0 + font_delta * 2.2)
+            iw = (176.0 + font_delta * 15.0) if idle_hov else (110.0 + font_delta * 8.0)
+            self._w_spring.target = iw
+            self._h_spring.target = ih
             self._top_spring.target = float_top
-            self._r_spring.target = 18.0 if idle_hov else 15.5
-            self._tension_spring.target = dock_target
+            self._r_spring.target = ih * 0.5
+            self._tension_spring.target = 13.5 if self._docked else 0.0
             self._expand_spring.target = 0.0
             self._vol_spring.target = 0.0
             self._media_spring.target = 0.0
@@ -688,6 +1180,7 @@ class LiquidIslandWidget(QOpenGLWidget):
             self._idle_hover_spring,
             self._mouse_active_spring,
             self._vol_display_spring,
+            self._drop_amt_spring,
         ):
             sp.step(dt)
 
@@ -710,7 +1203,8 @@ class LiquidIslandWidget(QOpenGLWidget):
         pill = self._pill_rect()
         pad_x = 48
         mx = max(0, int(pill.left() - pad_x))
-        my = 0 if self._docked else max(0, int(pill.top() - 14))
+        # Keep top of canvas unmasked while two-droplet metaball bridge is active!
+        my = 0 if (self._docked or self._drop_amt_spring.value > 0.02) else max(0, int(pill.top() - 16))
         mw = min(self.CANVAS_W - mx, int(pill.width() + pad_x * 2))
         mh = min(self.CANVAS_H - my, int(pill.bottom() - my + 16))
         m_tuple = (mx, my, mw, mh)
@@ -790,6 +1284,9 @@ class LiquidIslandWidget(QOpenGLWidget):
         glUniform1f(self._uniforms["uAccentAmt"], float(accent_amt))
         glUniform2f(self._uniforms["uMouse"], float(self._mouse_pos.x()), float(self._mouse_pos.y()))
         glUniform1f(self._uniforms["uMouseActive"], float(self._mouse_active_spring.value))
+        glUniform2f(self._uniforms["uDropPos"], float(self._drop_pos.x()), float(self._drop_pos.y()))
+        glUniform1f(self._uniforms["uDropAmt"], float(max(0.0, min(1.0, self._drop_amt_spring.value))))
+        glUniform1f(self._uniforms["uRipple"], float(self._merge_ripple_t if self._merge_ripple_t < 1.0 else 0.0))
 
         glBindBuffer(GL_ARRAY_BUFFER, self._vbo)
         glEnableVertexAttribArray(self._a_pos_loc)
@@ -1005,22 +1502,70 @@ class LiquidIslandWidget(QOpenGLWidget):
         fade_in = max(0.0, min(1.0, (opacity - 0.18) / 0.82))
         if fade_in <= 0.01:
             return
+
+        # Smoothly morph between compact horizontal card (h <= 215) and iOS 26 large poster card (h >= 270)!
+        poster_t = max(0.0, min(1.0, (pill.height() - 210.0) / 60.0))
+        self._card_vol_speaker_rect = QRectF()
+        self._card_vol_bar_rect = QRectF()
+
+        if poster_t < 0.98:
+            self._paint_expanded_compact(
+                painter, pill, primary, secondary, halo, track_bg, track_fg, fade_in * (1.0 - poster_t)
+            )
+        if poster_t > 0.02:
+            self._paint_expanded_poster(
+                painter, pill, primary, secondary, halo, track_bg, track_fg, fade_in * poster_t
+            )
+
+        # Delicate glass corner grip arc only on the corner being hovered or actively resized
+        active_corner = self._resizing_corner or self._hover_corner
+        if active_corner:
+            painter.setOpacity(fade_in * 0.72)
+            pen = QPen(primary, 2.2, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap)
+            painter.setPen(pen)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            ins = 9.0
+            arc_r = 16.0
+            if active_corner == "tl":
+                painter.drawArc(QRectF(pill.left() + ins, pill.top() + ins, arc_r, arc_r), 100 * 16, 70 * 16)
+            elif active_corner == "tr":
+                painter.drawArc(QRectF(pill.right() - ins - arc_r, pill.top() + ins, arc_r, arc_r), 10 * 16, 70 * 16)
+            elif active_corner == "bl":
+                painter.drawArc(QRectF(pill.left() + ins, pill.bottom() - ins - arc_r, arc_r, arc_r), 190 * 16, 70 * 16)
+            elif active_corner == "br":
+                painter.drawArc(QRectF(pill.right() - ins - arc_r, pill.bottom() - ins - arc_r, arc_r, arc_r), 280 * 16, 70 * 16)
+        painter.setOpacity(1.0)
+
+    def _paint_expanded_compact(
+        self,
+        painter: QPainter,
+        pill: QRectF,
+        primary: QColor,
+        secondary: QColor,
+        halo: QColor,
+        track_bg: QColor,
+        track_fg: QColor,
+        fade_in: float,
+    ):
         painter.setOpacity(fade_in)
 
         # Album Art (left, cached rounded) — clickable to jump to NetEase song page
         cov_size = 68
         cov_rect = QRectF(pill.left() + 18, pill.top() + 18, cov_size, cov_size)
         self._cover_rect = cov_rect
-        painter.drawPixmap(cov_rect.topLeft(), self._get_rounded_cover(cov_size, 14.0))
+        painter.drawPixmap(cov_rect, self._get_rounded_cover(cov_size, 14.0), QRectF(0, 0, cov_size * 2, cov_size * 2))
         if self._hover_jump:
             painter.setPen(QPen(QColor(255, 255, 255, 165), 1.4))
             painter.setBrush(QColor(255, 255, 255, 22))
             painter.drawRoundedRect(cov_rect.adjusted(0.5, 0.5, -0.5, -0.5), 14.0, 14.0)
 
-        # Title + Artist + Dual-line Synced Lyrics
+        # Title + Artist/Album + Dual-line Synced Lyrics (all scale cleanly with UI font size)
+        fd = max(0, self._lyric_font_size - 10)
+        title_h = 22.0 + fd * 2.0
+        artist_h = 17.0 + fd * 1.6
         info_x = cov_rect.right() + 14
         info_w = max(40.0, pill.right() - info_x - 18)
-        self._title_rect = QRectF(info_x - 4, pill.top() + 15, info_w + 4, 42)
+        self._title_rect = QRectF(info_x - 4, pill.top() + 15, info_w + 4, title_h + artist_h + 3)
         if self._hover_jump:
             painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(QColor(255, 255, 255, 24 if self._lum_smooth <= 0.62 else 22))
@@ -1032,7 +1577,7 @@ class LiquidIslandWidget(QOpenGLWidget):
         )
         self._draw_crisp_text(
             painter,
-            QRectF(info_x, pill.top() + 17, info_w, 22),
+            QRectF(info_x, pill.top() + 16, info_w, title_h),
             int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter),
             title_elided,
             primary,
@@ -1040,20 +1585,27 @@ class LiquidIslandWidget(QOpenGLWidget):
         )
 
         painter.setFont(self._font_artist)
-        sub_label = self._media.artist or self._media.app_name or "正在播放"
+        if self._media.artist and self._media.album:
+            sub_label = f"{self._media.artist} · {self._media.album}"
+        else:
+            sub_label = self._media.artist or self._media.album or self._media.app_name or "正在播放"
         artist_elided = QFontMetrics(self._font_artist).elidedText(
             sub_label, Qt.TextElideMode.ElideRight, int(info_w)
         )
+        artist_y = pill.top() + 16 + title_h + 1
         self._draw_crisp_text(
             painter,
-            QRectF(info_x, pill.top() + 39, info_w, 17),
+            QRectF(info_x, artist_y, info_w, artist_h),
             int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter),
             artist_elided,
             secondary,
             halo,
         )
 
-        # Dual-line lyrics with gentle slide-in animation
+        # Dual-line lyrics with gentle slide-in animation (scales cleanly with global UI font size)
+        lrc_y = artist_y + artist_h + 3
+        cur_lrc_h = 19.0 + fd * 1.8
+        nxt_lrc_h = 17.0 + fd * 1.6
         if self._media.has_lyrics and self._media.lyric_line:
             ease = 1.0 - (1.0 - self._lyric_anim_t) ** 3
             slide_y = (1.0 - ease) * 5.0
@@ -1064,13 +1616,13 @@ class LiquidIslandWidget(QOpenGLWidget):
             painter.setOpacity(fade_in * (0.35 + 0.65 * ease))
             self._draw_crisp_text(
                 painter,
-                QRectF(info_x, pill.top() + 59 + slide_y, info_w, 18),
+                QRectF(info_x, lrc_y + slide_y, info_w, cur_lrc_h),
                 int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter),
                 cur_elided,
                 primary,
                 halo,
             )
-            if self._media.next_lyric_line:
+            if self._media.next_lyric_line and (lrc_y + cur_lrc_h + nxt_lrc_h) < (pill.bottom() - 62.0):
                 painter.setFont(self._font_lyric_nxt)
                 nxt_elided = QFontMetrics(self._font_lyric_nxt).elidedText(
                     self._media.next_lyric_line, Qt.TextElideMode.ElideRight, int(info_w)
@@ -1078,7 +1630,7 @@ class LiquidIslandWidget(QOpenGLWidget):
                 painter.setOpacity(fade_in * 0.68)
                 self._draw_crisp_text(
                     painter,
-                    QRectF(info_x, pill.top() + 77 + slide_y * 0.6, info_w, 16),
+                    QRectF(info_x, lrc_y + cur_lrc_h + slide_y * 0.6, info_w, nxt_lrc_h),
                     int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter),
                     nxt_elided,
                     secondary,
@@ -1086,7 +1638,7 @@ class LiquidIslandWidget(QOpenGLWidget):
                 )
             painter.setOpacity(fade_in)
 
-        # Progress bar (clickable & draggable!)
+        # Progress bar (anchored cleanly near bottom)
         dur = self._media.duration
         if self._scrubbing_prog and dur > 0.1:
             frac = self._scrub_frac
@@ -1096,7 +1648,7 @@ class LiquidIslandWidget(QOpenGLWidget):
             frac = (pos / dur) if dur > 0.1 else 0.0
             frac = max(0.0, min(1.0, frac))
 
-        bar_y = pill.top() + 109
+        bar_y = pill.bottom() - 55.0
         bar_h = 6.2 if (self._hover_prog or self._scrubbing_prog) else 4.5
         self._prog_rect = QRectF(pill.left() + 56, bar_y - 8, pill.width() - 112, 20)
         bar_draw = QRectF(pill.left() + 56, bar_y - bar_h * 0.5 + 2.2, pill.width() - 112, bar_h)
@@ -1109,7 +1661,6 @@ class LiquidIslandWidget(QOpenGLWidget):
             painter.setBrush(track_fg)
             painter.drawRoundedRect(QRectF(bar_draw.left(), bar_draw.top(), fill_w, bar_h), bar_h * 0.5, bar_h * 0.5)
 
-        # Glowing thumb knob when hovering or dragging progress bar (only on seekable players)
         if self._media.can_seek and (self._hover_prog or self._scrubbing_prog) and dur > 0.1:
             knob_x = bar_draw.left() + bar_draw.width() * frac
             knob_y = bar_draw.center().y()
@@ -1118,7 +1669,6 @@ class LiquidIslandWidget(QOpenGLWidget):
             painter.setBrush(track_fg)
             painter.drawEllipse(QPointF(knob_x, knob_y), 4.6, 4.6)
 
-        # Time labels
         painter.setFont(self._font_time)
         self._draw_crisp_text(
             painter,
@@ -1139,7 +1689,7 @@ class LiquidIslandWidget(QOpenGLWidget):
         )
 
         # Media Control Buttons (Prev / Play-Pause / Next)
-        btn_y = pill.top() + 124
+        btn_y = pill.bottom() - 40.0
         cx = pill.center().x()
         self._btn_prev = QRectF(cx - 74, btn_y, 34, 28)
         self._btn_play = QRectF(cx - 19, btn_y - 2, 38, 32)
@@ -1154,7 +1704,192 @@ class LiquidIslandWidget(QOpenGLWidget):
         self._draw_prev_icon(painter, self._btn_prev.center(), primary)
         self._draw_play_pause_icon(painter, self._btn_play.center(), primary, self._media.is_playing)
         self._draw_next_icon(painter, self._btn_next.center(), primary)
-        painter.setOpacity(1.0)
+
+    def _paint_expanded_poster(
+        self,
+        painter: QPainter,
+        pill: QRectF,
+        primary: QColor,
+        secondary: QColor,
+        halo: QColor,
+        track_bg: QColor,
+        track_fg: QColor,
+        fade_in: float,
+    ):
+        """iOS 26 Large Poster Now-Playing Card (activated smoothly when dragged tall!)."""
+        painter.setOpacity(fade_in)
+        show_vol = pill.height() >= 340.0
+        pad_x = 24.0
+        inner_w = max(120.0, pill.width() - pad_x * 2)
+        bottom_reserve = 190.0 if show_vol else 156.0
+        cov_size = int(max(92.0, min(inner_w, pill.height() - bottom_reserve)))
+        cov_x = pill.center().x() - cov_size * 0.5
+        cov_y = pill.top() + 20.0
+        cov_rect = QRectF(cov_x, cov_y, cov_size, cov_size)
+        self._cover_rect = cov_rect
+
+        cov_pix = self._get_rounded_cover(cov_size, 18.0)
+        painter.drawPixmap(cov_rect, cov_pix, QRectF(0, 0, cov_pix.width(), cov_pix.height()))
+        if self._hover_jump:
+            painter.setPen(QPen(QColor(255, 255, 255, 165), 1.6))
+            painter.setBrush(QColor(255, 255, 255, 20))
+            painter.drawRoundedRect(cov_rect.adjusted(0.5, 0.5, -0.5, -0.5), 18.0, 18.0)
+
+        # Lyric / Title row + Right Equalizer (just like iOS 26 Control Center card)
+        fd = max(0, self._lyric_font_size - 10)
+        top_line_h = 22.0 + fd * 2.0
+        sub_line_h = 18.0 + fd * 1.6
+        info_y = cov_rect.bottom() + 12.0
+        eq_reserve = 34.0
+        info_w = max(60.0, inner_w - eq_reserve)
+        self._title_rect = QRectF(pill.left() + pad_x - 4, info_y - 2, info_w + 4, top_line_h + sub_line_h + 4)
+        if self._hover_jump:
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(255, 255, 255, 22))
+            painter.drawRoundedRect(self._title_rect, 8.0, 8.0)
+
+        art_alb = (
+            f"{self._media.artist} · {self._media.album}"
+            if (self._media.artist and self._media.album)
+            else (self._media.artist or self._media.album or self._media.app_name or "正在播放")
+        )
+        if self._media.has_lyrics and self._media.lyric_line:
+            top_line = self._media.lyric_line
+            sub_line = f"{self._media.title} — {art_alb}" if self._media.title else art_alb
+            top_font = self._font_lyric_pill
+        else:
+            top_line = self._media.title or "未在播放"
+            sub_line = art_alb
+            top_font = self._font_title
+
+        ease = 1.0 - (1.0 - self._lyric_anim_t) ** 3
+        slide_y = (1.0 - ease) * 5.0 if (self._media.has_lyrics and self._media.lyric_line) else 0.0
+
+        painter.setFont(top_font)
+        top_elided = QFontMetrics(top_font).elidedText(top_line, Qt.TextElideMode.ElideRight, int(info_w))
+        self._draw_crisp_text(
+            painter,
+            QRectF(pill.left() + pad_x, info_y + slide_y, info_w, top_line_h),
+            int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter),
+            top_elided,
+            primary,
+            halo,
+        )
+
+        painter.setFont(self._font_artist)
+        sub_elided = QFontMetrics(self._font_artist).elidedText(sub_line, Qt.TextElideMode.ElideRight, int(info_w))
+        self._draw_crisp_text(
+            painter,
+            QRectF(pill.left() + pad_x, info_y + top_line_h + 1, info_w, sub_line_h),
+            int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter),
+            sub_elided,
+            secondary,
+            halo,
+        )
+
+        # Animated equalizer bars on right of title row
+        eq_x = pill.right() - pad_x - 22.0
+        eq_cy = info_y + (top_line_h + sub_line_h) * 0.48
+        t = time.monotonic() * 6.5 if self._media.is_playing else 0.0
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(primary)
+        for i in range(4):
+            bar_h = (4.0 + (math.sin(t + i * 1.35) * 0.5 + 0.5) * 11.0) if self._media.is_playing else 4.0
+            painter.drawRoundedRect(QRectF(eq_x + i * 5.2, eq_cy - bar_h * 0.5, 2.8, bar_h), 1.4, 1.4)
+
+        # Full-width Progress Bar + Elapsed / Remaining Time
+        dur = self._media.duration
+        if self._scrubbing_prog and dur > 0.1:
+            frac = self._scrub_frac
+            pos = frac * dur
+        else:
+            pos = self._media.live_position()
+            frac = (pos / dur) if dur > 0.1 else 0.0
+            frac = max(0.0, min(1.0, frac))
+
+        bar_y = info_y + top_line_h + sub_line_h + 10.0
+        bar_h = 6.5 if (self._hover_prog or self._scrubbing_prog) else 5.0
+        self._prog_rect = QRectF(pill.left() + pad_x, bar_y - 8, inner_w, 20)
+        bar_draw = QRectF(pill.left() + pad_x, bar_y - bar_h * 0.5 + 2.5, inner_w, bar_h)
+
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(track_bg)
+        painter.drawRoundedRect(bar_draw, bar_h * 0.5, bar_h * 0.5)
+        if frac > 0.0:
+            fill_w = max(bar_h, bar_draw.width() * frac)
+            painter.setBrush(track_fg)
+            painter.drawRoundedRect(QRectF(bar_draw.left(), bar_draw.top(), fill_w, bar_h), bar_h * 0.5, bar_h * 0.5)
+
+        if self._media.can_seek and (self._hover_prog or self._scrubbing_prog) and dur > 0.1:
+            knob_x = bar_draw.left() + bar_draw.width() * frac
+            knob_y = bar_draw.center().y()
+            painter.setBrush(QColor(255, 255, 255, 75))
+            painter.drawEllipse(QPointF(knob_x, knob_y), 7.5, 7.5)
+            painter.setBrush(track_fg)
+            painter.drawEllipse(QPointF(knob_x, knob_y), 4.6, 4.6)
+
+        painter.setFont(self._font_time)
+        self._draw_crisp_text(
+            painter,
+            QRectF(bar_draw.left(), bar_draw.bottom() + 4, 52, 14),
+            int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter),
+            self._fmt_time(pos),
+            secondary,
+            halo,
+        )
+        rem_text = f"-{self._fmt_time(max(0.0, dur - pos))}" if dur > 0.5 else "--:--"
+        self._draw_crisp_text(
+            painter,
+            QRectF(bar_draw.right() - 56, bar_draw.bottom() + 4, 56, 14),
+            int(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter),
+            rem_text,
+            secondary,
+            halo,
+        )
+
+        # Big Media Control Buttons (Prev / Play-Pause / Next)
+        btn_y = bar_draw.bottom() + 24.0
+        cx = pill.center().x()
+        self._btn_prev = QRectF(cx - 86, btn_y, 40, 34)
+        self._btn_play = QRectF(cx - 22, btn_y - 2, 44, 38)
+        self._btn_next = QRectF(cx + 46, btn_y, 40, 34)
+
+        for name, rect in (("prev", self._btn_prev), ("play", self._btn_play), ("next", self._btn_next)):
+            if self._hover_btn == name:
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(QColor(255, 255, 255, 52 if self._lum_smooth <= 0.62 else 38))
+                painter.drawRoundedRect(rect, 12, 12)
+
+        self._draw_prev_icon(painter, self._btn_prev.center(), primary)
+        self._draw_play_pause_icon(painter, self._btn_play.center(), primary, self._media.is_playing)
+        self._draw_next_icon(painter, self._btn_next.center(), primary)
+
+        # Inline Volume Slider at bottom when tall enough (just like iOS 26 Now Playing card!)
+        if show_vol:
+            vy = pill.bottom() - 28.0
+            self._card_vol_speaker_rect = QRectF(pill.left() + pad_x - 4, vy - 12, 26, 24)
+            if self._hover_vol_speaker:
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(QColor(255, 255, 255, 42))
+                painter.drawRoundedRect(self._card_vol_speaker_rect, 8, 8)
+            self._draw_speaker_icon(
+                painter,
+                self._card_vol_speaker_rect.center(),
+                secondary,
+                self._vol_muted or self._vol_level <= 0.001,
+            )
+
+            vbar = QRectF(pill.left() + pad_x + 28, vy - 2.6, inner_w - 56, 5.2)
+            self._card_vol_bar_rect = vbar.adjusted(-4, -9, 4, 9)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(track_bg)
+            painter.drawRoundedRect(vbar, 2.6, 2.6)
+            vfill = max(0.0, min(1.0, self._vol_display_spring.value))
+            if vfill > 0.002:
+                painter.setBrush(track_fg)
+                painter.drawRoundedRect(QRectF(vbar.left(), vbar.top(), max(5.2, vbar.width() * vfill), vbar.height()), 2.6, 2.6)
+
+            self._draw_speaker_icon(painter, QPointF(pill.right() - pad_x - 9, vy), secondary, False)
 
     def _paint_volume_ui(
         self,
@@ -1284,14 +2019,32 @@ class LiquidIslandWidget(QOpenGLWidget):
             self._last_seek_send_ts = now
             self._smtc.send_command("seek", self._scrub_frac * self._media.duration)
 
-    def _apply_vol_scrub(self, x: float):
-        bar_l = self._vol_bar_rect.left() + 4.0
-        bar_w = max(1.0, self._vol_bar_rect.width() - 8.0)
+    def _apply_vol_scrub(self, x: float, bar_rect: Optional[QRectF] = None):
+        rect = bar_rect if (bar_rect is not None and not bar_rect.isEmpty()) else self._vol_bar_rect
+        bar_l = rect.left() + 4.0
+        bar_w = max(1.0, rect.width() - 8.0)
         frac = max(0.0, min(1.0, (x - bar_l) / bar_w))
         self._vol_level = frac
         self._vol_muted = frac <= 0.001
         self._vol_ctrl.set_volume(frac)
-        self._vol_show_until = time.monotonic() + 2.2
+        if self._expand_spring.value <= 0.45:
+            self._vol_show_until = time.monotonic() + 2.2
+
+    def _hit_resize_corner(self, pos: QPointF, pill: QRectF) -> str:
+        """Detect if cursor is inside any of the 4 corner resize zones of the expanded card."""
+        if self._expand_spring.value < 0.65 or not self._media.active:
+            return ""
+        m = 20.0
+        corners = (
+            ("tl", QRectF(pill.left() - 4, pill.top() - 4, m, m)),
+            ("tr", QRectF(pill.right() - m + 4, pill.top() - 4, m, m)),
+            ("bl", QRectF(pill.left() - 4, pill.bottom() - m + 4, m, m)),
+            ("br", QRectF(pill.right() - m + 4, pill.bottom() - m + 4, m, m)),
+        )
+        for name, rect in corners:
+            if rect.contains(pos):
+                return name
+        return ""
 
     def _open_netease_song_page(self):
         """Open the current song's page directly in NetEase CloudMusic client (fallback to web)."""
@@ -1312,14 +2065,25 @@ class LiquidIslandWidget(QOpenGLWidget):
         pos = event.position()
         self._mouse_pos = pos
 
+        # 0. Active 4-corner stepless resize
+        if self._resizing_corner:
+            dx = pos.x() - self._resize_press_pos.x()
+            dy = pos.y() - self._resize_press_pos.y()
+            dw = (2.0 * dx) if ("r" in self._resizing_corner) else (-2.0 * dx)
+            dh = dy if ("b" in self._resizing_corner) else (-dy)
+            self._custom_exp_w = max(300.0, min(480.0, self._resize_start_w + dw))
+            self._custom_exp_h = max(156.0, min(440.0, self._resize_start_h + dh))
+            return
+
         # 1. Active progress bar drag
         if self._scrubbing_prog:
             self._apply_prog_scrub(pos.x(), send_now=False)
             return
 
-        # 2. Active volume bar drag
+        # 2. Active volume bar drag (either volume pill or inline poster card volume bar)
         if self._scrubbing_vol:
-            self._apply_vol_scrub(pos.x())
+            target_bar = self._card_vol_bar_rect if (self._expand_spring.value > 0.45 and not self._card_vol_bar_rect.isEmpty()) else self._vol_bar_rect
+            self._apply_vol_scrub(pos.x(), target_bar)
             return
 
         # 3. Active window drag (free positioning + magnetic top-center snap!)
@@ -1330,47 +2094,80 @@ class LiquidIslandWidget(QOpenGLWidget):
                 self._dragging = True
                 self._docked = False
             if self._dragging:
+                self._snap_gliding = False
                 new_pos = self._drag_win_start + delta
-                sc = QGuiApplication.screenAt(gpos) or self.screen() or QGuiApplication.primaryScreen()
+                sc = QGuiApplication.screenAt(gpos) or self._find_target_screen()
                 if sc:
                     geo = sc.geometry()
                     snap_x = geo.x() + (geo.width() - self.CANVAS_W) // 2
                     snap_y = geo.y()
-                    # Magnetic snap to top-center when dragged near the top bezel center
-                    if abs(new_pos.x() - snap_x) < 42 and (new_pos.y() - snap_y) <= 24:
-                        new_pos = QPoint(snap_x, snap_y)
-                        self._docked = True
-                    else:
-                        self._docked = False
-                        # Keep pill comfortably inside screen bounds
-                        pill_half = int(self._w_spring.value * 0.5)
-                        min_x = geo.x() - (self.CANVAS_W // 2 - pill_half) + 8
-                        max_x = geo.x() + geo.width() - (self.CANVAS_W // 2 + pill_half) - 8
-                        min_y = geo.y() - 10
-                        max_y = geo.y() + geo.height() - int(self._h_spring.value) - 24
-                        new_pos = QPoint(
-                            max(min_x, min(max_x, new_pos.x())),
-                            max(min_y, min(max_y, new_pos.y())),
+
+                    # Keep pill comfortably inside screen bounds while dragging
+                    pill_half = int(self._w_spring.value * 0.5)
+                    min_x = geo.x() - (self.CANVAS_W // 2 - pill_half) + 8
+                    max_x = geo.x() + geo.width() - (self.CANVAS_W // 2 + pill_half) - 8
+                    min_y = geo.y() - 26
+                    max_y = geo.y() + geo.height() - int(self._h_spring.value) - 40
+                    new_pos = QPoint(
+                        max(min_x, min(max_x, new_pos.x())),
+                        max(min_y, min(max_y, new_pos.y())),
+                    )
+
+                    # Measure distance from the top-center magnetic spot
+                    dx_signed = (new_pos.x() - snap_x)
+                    dx_snap = abs(dx_signed)
+                    dy_snap = max(0, new_pos.y() - snap_y)
+                    dist_snap = math.hypot(dx_snap, dy_snap)
+
+                    self._docked = False
+                    # Only emerge the top hanging teardrop when dragging CLOSE to top-center!
+                    if dx_snap < 135 and dy_snap < 130:
+                        prox = max(0.0, min(1.0, 1.0 - dist_snap / 155.0))
+                        # Close-range two-droplet metaball liquid bridge inside the island's own shader!
+                        fuse = max(0.0, min(1.0, 1.0 - max(0.0, dy_snap - 4.0) / 52.0)) * max(0.0, min(1.0, 1.0 - dx_snap / 95.0))
+                        self._drop_amt_spring.target = fuse
+                        # Position the hanging droplet tip in our canvas coordinates
+                        drop_tip_screen_x = geo.x() + geo.width() * 0.5 + max(-18.0, min(18.0, dx_signed * 0.18))
+                        drop_tip_screen_y = geo.y() + 10.0 + prox * 14.0
+                        self._drop_pos = QPointF(
+                            drop_tip_screen_x - new_pos.x(),
+                            drop_tip_screen_y - new_pos.y(),
                         )
+                        # Seamlessly hand off from the separate top teardrop window to the fused metaball shader
+                        handoff_fade = max(0.0, min(1.0, 1.0 - fuse * 1.15))
+                        if handoff_fade > 0.04:
+                            self._snap_indicator.show_on_screen(sc, prox, lean_x=dx_signed, handoff_fade=handoff_fade)
+                        else:
+                            self._snap_indicator.dismiss()
+
+                        # Mark snap-ready when released inside the liquid fusion zone
+                        if dx_snap < 68 and dy_snap < 50:
+                            self._snap_pending = True
+                            self._snap_target_pos = QPoint(snap_x, snap_y)
+                            self._snap_target_screen = sc
+                        else:
+                            self._snap_pending = False
+                    else:
+                        self._snap_pending = False
+                        self._drop_amt_spring.target = 0.0
+                        self._snap_indicator.dismiss()
+
                 self.move(new_pos)
                 return
 
-        # 4. Hover hit-testing
+        # 4. Hover hit-testing (visual cursor/highlight hints only — never triggers expand!)
         pill = self._pill_rect().adjusted(-12, -6, 12, 12)
-        in_pill = pill.contains(pos)
-        if in_pill != self._hovered:
-            self._hovered = in_pill
-            if not in_pill:
-                self._hover_leave_ts = time.monotonic()
+        self._hovered = pill.contains(pos)
 
         self._hover_btn = ""
         self._hover_prog = False
         self._hover_jump = False
         self._hover_vol_speaker = False
+        self._hover_corner = self._hit_resize_corner(pos, self._pill_rect())
 
         if self._vol_spring.value > 0.45:
             self._hover_vol_speaker = self._vol_speaker_rect.contains(pos)
-        elif self._expand_spring.value > 0.5:
+        elif self._expand_spring.value > 0.5 and not self._hover_corner:
             if self._btn_prev.contains(pos):
                 self._hover_btn = "prev"
             elif self._btn_play.contains(pos):
@@ -1379,29 +2176,37 @@ class LiquidIslandWidget(QOpenGLWidget):
                 self._hover_btn = "next"
             elif self._prog_rect.contains(pos) and self._media.can_seek:
                 self._hover_prog = True
+            elif not self._card_vol_speaker_rect.isEmpty() and self._card_vol_speaker_rect.contains(pos):
+                self._hover_vol_speaker = True
             elif self._cover_rect.contains(pos) or self._title_rect.contains(pos):
                 self._hover_jump = True
 
-        # Update cursor hint for interactive controls
-        if (
+        # Update cursor hint for interactive controls & 4-corner stepless resize
+        if self._hover_corner in ("tl", "br"):
+            self.setCursor(Qt.CursorShape.SizeFDiagCursor)
+        elif self._hover_corner in ("tr", "bl"):
+            self.setCursor(Qt.CursorShape.SizeBDiagCursor)
+        elif (
             self._hover_btn
             or self._hover_prog
             or self._hover_jump
             or self._hover_vol_speaker
             or (self._vol_spring.value > 0.45 and self._vol_bar_rect.contains(pos))
+            or (self._expand_spring.value > 0.5 and not self._card_vol_bar_rect.isEmpty() and self._card_vol_bar_rect.contains(pos))
+            or (not self._expanded and self._media.active and self._hovered)
         ):
             self.setCursor(Qt.CursorShape.PointingHandCursor)
         else:
             self.setCursor(Qt.CursorShape.ArrowCursor)
 
     def leaveEvent(self, event):
-        if not self._dragging and not self._scrubbing_prog and not self._scrubbing_vol:
+        if not self._dragging and not self._scrubbing_prog and not self._scrubbing_vol and not self._resizing_corner:
             self._hovered = False
-            self._hover_leave_ts = time.monotonic()
             self._hover_btn = ""
             self._hover_prog = False
             self._hover_jump = False
             self._hover_vol_speaker = False
+            self._hover_corner = ""
             self.setCursor(Qt.CursorShape.ArrowCursor)
 
     def mousePressEvent(self, event):
@@ -1409,6 +2214,16 @@ class LiquidIslandWidget(QOpenGLWidget):
             return
         pos = event.position()
         self._press_on_jump_target = False
+        self._press_to_expand = False
+
+        # 0. 4-corner stepless card resize
+        corner = self._hit_resize_corner(pos, self._pill_rect())
+        if corner:
+            self._resizing_corner = corner
+            self._resize_press_pos = pos
+            self._resize_start_w = self._w_spring.value
+            self._resize_start_h = self._h_spring.value
+            return
 
         # 1. Volume pill controls
         if self._vol_spring.value > 0.45:
@@ -1418,10 +2233,10 @@ class LiquidIslandWidget(QOpenGLWidget):
                 return
             if self._vol_bar_rect.contains(pos):
                 self._scrubbing_vol = True
-                self._apply_vol_scrub(pos.x())
+                self._apply_vol_scrub(pos.x(), self._vol_bar_rect)
                 return
 
-        # 2. Expanded media controls & progress scrub
+        # 2. Expanded media controls, inline poster volume & progress scrub
         if self._expand_spring.value > 0.5 and self._media.active:
             if self._btn_prev.contains(pos):
                 self._smtc.send_command("prev")
@@ -1436,37 +2251,78 @@ class LiquidIslandWidget(QOpenGLWidget):
                 self._scrubbing_prog = True
                 self._apply_prog_scrub(pos.x(), send_now=True)
                 return
+            if not self._card_vol_speaker_rect.isEmpty() and self._card_vol_speaker_rect.contains(pos):
+                self._vol_level, self._vol_muted = self._vol_ctrl.toggle_mute()
+                return
+            if not self._card_vol_bar_rect.isEmpty() and self._card_vol_bar_rect.contains(pos):
+                self._scrubbing_vol = True
+                self._apply_vol_scrub(pos.x(), self._card_vol_bar_rect)
+                return
             if self._cover_rect.contains(pos) or self._title_rect.contains(pos):
                 self._press_on_jump_target = True
 
-        # 3. Otherwise start potential window drag (keeping expanded state if currently expanded)
+        # 3. Otherwise start potential window drag (or click-to-expand if released without dragging!)
         if self._pill_rect().adjusted(-8, -4, 8, 8).contains(pos):
+            if not self._expanded:
+                self._press_to_expand = True
             self._drag_pending = True
             self._dragging = False
-            self._drag_was_expanded = self._expand_spring.value > 0.35
+            self._drag_was_expanded = self._expanded
             self._drag_press_global = event.globalPosition().toPoint()
             self._drag_win_start = self.pos()
 
     def mouseReleaseEvent(self, event):
         if event.button() != Qt.MouseButton.LeftButton:
             return
+        if self._resizing_corner:
+            self._resizing_corner = ""
+            if self._on_exp_size_changed and self._custom_exp_w is not None and self._custom_exp_h is not None:
+                self._on_exp_size_changed(self._custom_exp_w, self._custom_exp_h)
+            return
         if self._scrubbing_prog:
             self._apply_prog_scrub(event.position().x(), send_now=True)
             self._scrubbing_prog = False
         if self._scrubbing_vol:
             self._scrubbing_vol = False
+        # Single click (without drag) on collapsed media pill expands the card (idle click reserved for future)
+        if self._press_to_expand and not self._dragging and self._media.active:
+            self._expanded = True
         # Single click (without drag) on cover or song title jumps to NetEase song page!
-        if self._press_on_jump_target and not self._dragging and self._expand_spring.value > 0.5:
+        elif self._press_on_jump_target and not self._dragging and self._expand_spring.value > 0.5:
             self._open_netease_song_page()
+        self._press_to_expand = False
         self._press_on_jump_target = False
         self._drag_pending = False
         self._dragging = False
         self._drag_was_expanded = False
+        self._snap_indicator.dismiss()
+        if self._snap_pending and self._snap_target_screen is not None:
+            # Smooth physical spring glide into top-center while the two droplets coalesce!
+            self._snap_pending = False
+            self._target_screen_name = self._snap_target_screen.name()
+            self._glide_x.value = float(self.x())
+            self._glide_x.target = float(self._snap_target_pos.x())
+            self._glide_x.vel = 0.0
+            self._glide_y.value = float(self.y())
+            self._glide_y.target = float(self._snap_target_pos.y())
+            self._glide_y.vel = 0.0
+            self._snap_gliding = True
+            self._docked = True
+            self._drop_amt_spring.target = 0.0
+        else:
+            self._snap_pending = False
+            self._drop_amt_spring.target = 0.0
 
     def mouseDoubleClickEvent(self, event):
         if event.button() != Qt.MouseButton.LeftButton:
             return
         pos = event.position()
+        # Double-clicking any corner resets custom card size back to default compact card!
+        if self._hit_resize_corner(pos, self._pill_rect()):
+            self.set_expanded_size(None, None)
+            if self._on_exp_size_changed:
+                self._on_exp_size_changed(0.0, 0.0)
+            return
         # Ignore double-clicks on buttons / progress / cover / title / volume controls
         if self._expand_spring.value > 0.5 and (
             self._btn_prev.contains(pos)
@@ -1475,12 +2331,14 @@ class LiquidIslandWidget(QOpenGLWidget):
             or self._prog_rect.contains(pos)
             or self._cover_rect.contains(pos)
             or self._title_rect.contains(pos)
+            or (not self._card_vol_bar_rect.isEmpty() and self._card_vol_bar_rect.contains(pos))
+            or (not self._card_vol_speaker_rect.isEmpty() and self._card_vol_speaker_rect.contains(pos))
         ):
             return
         if self._vol_spring.value > 0.45 and (self._vol_speaker_rect.contains(pos) or self._vol_bar_rect.contains(pos)):
             return
-        # Double-click on glass body snaps back to top-center!
-        self.snap_to_top_center()
+        # Double-click on glass body snaps back to top-center with subtle merge ripple!
+        self.snap_to_top_center(with_ripple=True)
 
     def wheelEvent(self, event):
         # Scroll wheel on the island adjusts master volume smoothly!

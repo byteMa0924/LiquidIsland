@@ -59,6 +59,7 @@ class MediaState:
     is_playing: bool = False
     title: str = ""
     artist: str = ""
+    album: str = ""
     app_id: str = ""
     app_name: str = "正在播放"
     position: float = 0.0
@@ -67,6 +68,7 @@ class MediaState:
     can_seek: bool = False
     netease_song_id: Optional[int] = None
     thumbnail_bytes: Optional[bytes] = None
+    thumbnail_sig: str = ""
     track_key: str = ""
     lyric_line: str = ""
     next_lyric_line: str = ""
@@ -411,6 +413,14 @@ class SMTCWorker:
         self._stop = False
         self._last_thumb_key = ""
         self._cached_thumb: Optional[bytes] = None
+        self._cached_thumb_sig = ""
+        self._prev_track_thumb_sig = ""
+        self._thumb_pending = False
+        self._thumb_retry_until = 0.0
+        self._thumb_last_check = 0.0
+        self._ne_cover_inflight: set[str] = set()
+        self._ne_cover_cache: dict[str, bytes] = {}
+        self._ne_album_cache: dict[str, str] = {}
 
         # Smart timeline tracking (fixes stale SMTC position stutter + supports players without SMTC timeline)
         self._tl_track_key = ""
@@ -429,6 +439,7 @@ class SMTCWorker:
                 is_playing=self._state.is_playing,
                 title=self._state.title,
                 artist=self._state.artist,
+                album=self._state.album,
                 app_id=self._state.app_id,
                 app_name=self._state.app_name,
                 position=self._state.position,
@@ -437,6 +448,7 @@ class SMTCWorker:
                 can_seek=self._state.can_seek,
                 netease_song_id=self._state.netease_song_id,
                 thumbnail_bytes=self._state.thumbnail_bytes,
+                thumbnail_sig=self._state.thumbnail_sig,
                 track_key=self._state.track_key,
             )
         if st.active and st.track_key:
@@ -479,6 +491,86 @@ class SMTCWorker:
             self._loop.run_until_complete(self._main_loop())
         except Exception:
             pass
+
+    @staticmethod
+    def _thumb_signature(data: Optional[bytes]) -> str:
+        if not data:
+            return ""
+        n = len(data)
+        return f"{n}:{data[:32].hex()}:{data[-32:].hex()}"
+
+    def _request_netease_cover(self, track_key: str, song_id: int):
+        if not song_id:
+            return
+        with self._lock:
+            if track_key in self._ne_cover_cache or track_key in self._ne_cover_inflight:
+                return
+            self._ne_cover_inflight.add(track_key)
+        threading.Thread(
+            target=self._fetch_netease_cover_worker,
+            args=(track_key, song_id),
+            daemon=True,
+        ).start()
+
+    def _fetch_netease_cover_worker(self, track_key: str, song_id: int):
+        img_bytes: Optional[bytes] = None
+        album_name = ""
+        try:
+            url = f"https://music.163.com/api/song/detail/?id={song_id}&ids=%5B{song_id}%5D"
+            res = subprocess.run(
+                [
+                    "curl.exe", "-sLg", "--max-time", "5",
+                    "-H", "Referer: https://music.163.com/",
+                    "-H", "User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64)",
+                    url,
+                ],
+                capture_output=True,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000),
+                timeout=7,
+            )
+            if res.returncode == 0 and res.stdout:
+                data = json.loads(res.stdout.decode("utf-8", errors="ignore"))
+                songs = data.get("songs") or []
+                if songs and isinstance(songs[0], dict):
+                    alb = songs[0].get("album") or {}
+                    album_name = str(alb.get("name") or "").strip()
+                    if album_name:
+                        with self._lock:
+                            self._ne_album_cache[track_key] = album_name
+                            if len(self._ne_album_cache) > 60:
+                                oldest_a = next(iter(self._ne_album_cache))
+                                if oldest_a != track_key:
+                                    self._ne_album_cache.pop(oldest_a, None)
+                    pic_url = alb.get("picUrl") or ""
+                    if pic_url:
+                        sep = "&" if "?" in pic_url else "?"
+                        dl_url = f"{pic_url}{sep}param=512y512"
+                        img_res = subprocess.run(
+                            ["curl.exe", "-sL", "--max-time", "6", dl_url],
+                            capture_output=True,
+                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000),
+                            timeout=8,
+                        )
+                        if img_res.returncode == 0 and len(img_res.stdout) > 512:
+                            img_bytes = img_res.stdout
+        except Exception:
+            img_bytes = None
+        finally:
+            with self._lock:
+                if album_name:
+                    self._ne_album_cache[track_key] = album_name
+                    if len(self._ne_album_cache) > 60:
+                        oldest_a = next(iter(self._ne_album_cache))
+                        if oldest_a != track_key:
+                            self._ne_album_cache.pop(oldest_a, None)
+                if img_bytes:
+                    self._ne_cover_cache[track_key] = img_bytes
+                    # Keep cache bounded
+                    if len(self._ne_cover_cache) > 40:
+                        oldest = next(iter(self._ne_cover_cache))
+                        if oldest != track_key:
+                            self._ne_cover_cache.pop(oldest, None)
+                self._ne_cover_inflight.discard(track_key)
 
     async def _main_loop(self):
         from winrt.windows.media.control import (
@@ -546,6 +638,7 @@ class SMTCWorker:
                 props = await session.try_get_media_properties_async()
                 title = (props.title or "").strip() if props else ""
                 artist = (props.artist or "").strip() if props else ""
+                album = (props.album_title or "").strip() if props else ""
                 app_id = session.source_app_user_model_id or ""
                 track_key = f"{title}||{artist}"
 
@@ -611,10 +704,33 @@ class SMTCWorker:
                     cur_pos = self._tl_pos
                     cur_sync_ts = self._tl_sync_ts
 
-                thumb_bytes = self._cached_thumb
+                # Smart cover refresh: prevents stale previous-song cover when SMTC updates thumbnail late!
                 if track_key != self._last_thumb_key:
+                    self._prev_track_thumb_sig = self._cached_thumb_sig
                     self._last_thumb_key = track_key
-                    thumb_bytes = None
+                    self._cached_thumb = None
+                    self._cached_thumb_sig = ""
+                    self._thumb_pending = True
+                    self._thumb_retry_until = now + 5.0
+                    self._thumb_last_check = 0.0
+                    if ne_song_id:
+                        self._request_netease_cover(track_key, ne_song_id)
+
+                # Prefer exact NetEase cover & album name fetched by song_id once available
+                with self._lock:
+                    ne_cov = self._ne_cover_cache.get(track_key)
+                    ne_alb = self._ne_album_cache.get(track_key, "")
+                if not album and ne_alb:
+                    album = ne_alb
+                if ne_cov:
+                    ne_sig = self._thumb_signature(ne_cov)
+                    if ne_sig != self._cached_thumb_sig:
+                        self._cached_thumb = ne_cov
+                        self._cached_thumb_sig = ne_sig
+                    self._thumb_pending = False
+                elif self._thumb_pending and (now - self._thumb_last_check) >= 0.30:
+                    self._thumb_last_check = now
+                    new_bytes = None
                     if props and props.thumbnail:
                         try:
                             stream = await props.thumbnail.open_read_async()
@@ -624,10 +740,24 @@ class SMTCWorker:
                                 await reader.load_async(size)
                                 buf = bytearray(size)
                                 reader.read_bytes(buf)
-                                thumb_bytes = bytes(buf)
+                                new_bytes = bytes(buf)
                         except Exception:
-                            thumb_bytes = None
-                    self._cached_thumb = thumb_bytes
+                            new_bytes = None
+                    new_sig = self._thumb_signature(new_bytes)
+                    if new_bytes and new_sig != self._prev_track_thumb_sig:
+                        # Fresh cover confirmed different from previous track!
+                        self._cached_thumb = new_bytes
+                        self._cached_thumb_sig = new_sig
+                        self._thumb_pending = False
+                    elif now >= self._thumb_retry_until:
+                        # Timeout (e.g. two songs from the same album share identical cover) -> accept it
+                        if new_bytes:
+                            self._cached_thumb = new_bytes
+                            self._cached_thumb_sig = new_sig
+                        self._thumb_pending = False
+
+                thumb_bytes = self._cached_thumb
+                thumb_sig = self._cached_thumb_sig
 
                 if title or ne_song_id:
                     self._lyrics.request_lyrics(track_key, title, artist, app_id, song_id=ne_song_id)
@@ -638,6 +768,7 @@ class SMTCWorker:
                         is_playing=is_playing,
                         title=title,
                         artist=artist,
+                        album=album,
                         app_id=app_id,
                         app_name=friendly_app_name(app_id),
                         position=cur_pos,
@@ -646,6 +777,7 @@ class SMTCWorker:
                         can_seek=can_seek,
                         netease_song_id=ne_song_id,
                         thumbnail_bytes=thumb_bytes,
+                        thumbnail_sig=thumb_sig,
                         track_key=track_key,
                     )
             except Exception:
