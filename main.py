@@ -165,6 +165,7 @@ def main():
     shared_vol = VolumeController()
     settings = _load_settings()
     lyric_size_state = {"val": max(8, min(16, int(settings.get("lyric_font_size", 10))))}
+    refraction_state = {"val": max(0, min(100, int(settings.get("refraction_pct", 50))))}
     fps_state = {"val": 120 if int(settings.get("target_fps", 120)) >= 90 else 60}
     capture_mode_state = {"val": False}
     saved_ew = settings.get("exp_w")
@@ -205,6 +206,7 @@ def main():
                 on_exp_size_changed=on_exp_size_changed,
                 target_fps=fps_state["val"],
                 capture_mode=capture_mode_state["val"],
+                refraction_pct=refraction_state["val"],
             )
             islands[name] = w
         return w
@@ -342,6 +344,37 @@ def main():
     row.addWidget(lbl_val)
     lyric_size_action.setDefaultWidget(slider_box)
 
+    # Live glass refraction intensity & inward reach slider (0% flat clear glass .. 50% default .. 100% full-body lens)
+    refract_action = QWidgetAction(menu)
+    refract_box = QWidget(menu)
+    rrow = QHBoxLayout(refract_box)
+    rrow.setContentsMargins(14, 6, 14, 6)
+    rrow.setSpacing(8)
+    lbl_ref_title = QLabel("玻璃折射", refract_box)
+    ref_slider = QSlider(Qt.Orientation.Horizontal, refract_box)
+    ref_slider.setRange(0, 100)
+    ref_slider.setSingleStep(5)
+    ref_slider.setPageStep(10)
+    ref_slider.setFixedWidth(106)
+    ref_slider.setValue(refraction_state["val"])
+    lbl_ref_val = QLabel(f"{refraction_state['val']}%", refract_box)
+    lbl_ref_val.setFixedWidth(34)
+    lbl_ref_val.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+
+    def on_refract_changed(val: int):
+        refraction_state["val"] = val
+        lbl_ref_val.setText(f"{val}%")
+        for w in islands.values():
+            w.set_refraction_pct(val)
+        settings["refraction_pct"] = val
+        _save_settings(settings)
+
+    ref_slider.valueChanged.connect(on_refract_changed)
+    rrow.addWidget(lbl_ref_title)
+    rrow.addWidget(ref_slider)
+    rrow.addWidget(lbl_ref_val)
+    refract_action.setDefaultWidget(refract_box)
+
     def activate_existing_instance():
         targets = [sc for sc in QGuiApplication.screens() if sc.name() in enabled_screens]
         if not targets:
@@ -430,6 +463,7 @@ def main():
     menu.addMenu(fps_menu)
     menu.addSeparator()
     menu.addAction(lyric_size_action)
+    menu.addAction(refract_action)
     menu.addSeparator()
     menu.addAction(act_autostart)
     menu.addSeparator()

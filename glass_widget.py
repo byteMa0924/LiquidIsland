@@ -135,6 +135,7 @@ uniform float uMouseActive; // 0..1 smooth mouse hover intensity
 uniform vec2 uDropPos;      // top-center snap droplet tip in canvas logical coords (px)
 uniform float uDropAmt;     // 0..1 metaball two-droplet liquid fusion strength
 uniform float uRipple;      // 0..1 post-merge subtle optical ripple & top-edge shimmer
+uniform float uRefract;     // 0..1 user-tunable glass refraction intensity & reach (0=flat clear glass, 0.5=default, 1.0=full-body lens)
 
 // Polynomial smooth minimum for organic liquid surface-tension attachment
 float smin(float a, float b, float k) {
@@ -244,27 +245,29 @@ void main() {
     float insideAlpha = smoothstep(0.9, -0.85, d);
     float distIn = max(-d, 0.0);
 
-    // True Apple water-droplet optical refraction (Glisse / bilalgursen/liquid-glass optics):
-    // 1) Smooth corner-ridge-free normal `way` using fieldR >= bezelW (zero faceted corner ridges!)
-    // 2) Spherical water-meniscus profile: pull = strength * (1 - sqrt((2 - x) * x))
-    // 3) Subtle whole-droplet crystal zoom (1.035x) so the ENTIRE surface feels like clear liquid lens
-    // 4) Continuous 5-tap spectral dispersion along the bend (silky prism shimmer, ZERO 3-color ghosting!)
+    // Seamless concentric rounded-rectangle optical refraction:
+    // - Uses true rounded-rect SDF depth `distIn` so refraction bands shrink strictly parallel to the border
+    // - Uses continuous aspect-matched `relNorm = (p - center) / halfSize` so there are ZERO 45° corner seams
+    //   and ZERO circular fisheye distortion!
+    // - 0%: 100% flat clear glass | 50%: crisp liquid rim | 100%: full edge-to-center rectangular refraction
     float minHalf = min(uPillSize.x, uPillSize.y) * 0.5;
-    float bezelW = max(18.0, minHalf * 0.98);
-    float fieldR = minHalf;
+    float rf = clamp(uRefract, 0.0, 1.0);
 
     vec2 pillCenter = vec2(uRes.x * 0.5, uPillTop + uPillSize.y * 0.5);
     vec2 grad = calcGrad(p);
-    vec2 way = calcFieldGrad(p, fieldR);
+    // Keep ridge-free `way` only for smooth specular highlights (never used to split refraction!)
+    vec2 way = calcFieldGrad(p, minHalf);
 
+    // Refraction reach shrinks inward parallel to the exact rounded-rect border (reaches center at 100%)
+    float bezelW = max(14.0, minHalf * mix(0.32, 1.0, rf));
     float x = clamp(distIn / bezelW, 0.0, 1.0);
-    float meniscus = 1.0 - sqrt(max(0.0, (2.0 - x) * x));
-    float pullMax = 15.0 + smoothstep(20.0, 85.0, minHalf) * 14.0;
-    float pull = pullMax * meniscus;
+    float rimCurve = pow(1.0 - x, mix(2.7, 1.25, rf));
 
-    // Whole-droplet optical water-lens zoom so even dead-center text shows clear liquid refraction
-    float zoom = 1.0 + 0.058 * (1.0 - 0.25 * x);
-    vec2 basePos = pillCenter + (p - pillCenter) / zoom - way * pull;
+    vec2 rel = p - pillCenter;
+    vec2 relNorm = rel / max(uPillSize * 0.5, vec2(1.0));
+    float pullMax = (14.0 + smoothstep(20.0, 85.0, minHalf) * 14.0) * (rf * 1.9);
+    vec2 refractOffset = relNorm * (pullMax * rimCurve);
+    vec2 basePos = p - refractOffset;
 
     // Subtle post-merge optical water ripple radiating from top-center merge point
     float rippleRing = 0.0;
@@ -284,8 +287,8 @@ void main() {
         topKiss = exp(-p.y * 0.14) * exp(-abs(p.x - uRes.x * 0.5) * 0.011) * pulse;
     }
 
-    // 5-tap continuous spectral dispersion along the water meniscus (smooth rainbow refraction, no double-vision!)
-    vec2 spread = way * (pull * 0.14);
+    // 5-tap continuous spectral dispersion along the seamless refraction offset (zero seams, zero at 0%!)
+    vec2 spread = refractOffset * (0.14 * mix(0.85, 1.15, rf));
     vec3 glass;
     if (dot(spread, spread) >= 0.06) {
         vec3 s0 = sampleBackdrop(basePos + spread);
@@ -653,6 +656,7 @@ class LiquidIslandWidget(QOpenGLWidget):
         on_exp_size_changed: Optional[Callable[[float, float], None]] = None,
         target_fps: int = 120,
         capture_mode: bool = False,
+        refraction_pct: int = 50,
     ):
         super().__init__()
         self.setWindowFlags(
@@ -797,6 +801,7 @@ class LiquidIslandWidget(QOpenGLWidget):
         self._fullscreen_hidden = False
         self._capture_mode = bool(capture_mode)
         self._capture_freeze_pending = bool(capture_mode)
+        self._refraction_pct = max(0, min(100, int(refraction_pct)))
         self._last_frame_ts = time.monotonic()
         self._last_mask_rect = (0, 0, 0, 0)
 
@@ -842,6 +847,12 @@ class LiquidIslandWidget(QOpenGLWidget):
         if self._timer.isActive() and self._timer_is_high_fps:
             self._timer.setTimerType(Qt.TimerType.PreciseTimer)
             self._timer.setInterval(8 if self._target_fps >= 90 else 16)
+
+    def set_refraction_pct(self, pct: int):
+        """Adjust glass refraction strength & inward reach (0 = flat clear glass, 50 = default, 100 = full-body lens)."""
+        self._refraction_pct = max(0, min(100, int(pct)))
+        self._wake_high_fps()
+        self.update()
 
     def set_capture_mode(self, enabled: bool):
         """Toggle screenshot/recording mode: freezes a clean full-canvas backdrop, disables WDA_EXCLUDEFROMCAPTURE & fullscreen auto-hide."""
@@ -942,6 +953,7 @@ class LiquidIslandWidget(QOpenGLWidget):
         self._fullscreen_hidden = False
         self._capture_mode = bool(capture_mode)
         self._capture_freeze_pending = bool(capture_mode)
+        self._refraction_pct = max(0, min(100, int(refraction_pct)))
         if not self.isVisible():
             self.show()
         self.raise_()
@@ -1015,7 +1027,7 @@ class LiquidIslandWidget(QOpenGLWidget):
         for name in (
             "uBackdrop", "uRes", "uPillSize", "uPillTop", "uRadius",
             "uTension", "uLum", "uAccent", "uAccentAmt", "uMouse", "uMouseActive",
-            "uDropPos", "uDropAmt", "uRipple",
+            "uDropPos", "uDropAmt", "uRipple", "uRefract",
         ):
             self._uniforms[name] = glGetUniformLocation(self._program, name)
 
@@ -1415,7 +1427,7 @@ class LiquidIslandWidget(QOpenGLWidget):
                 set_window_capture_excluded(int(self.winId()), False)
         else:
             # Sub-rect BitBlt + partial glTexSubImage2D: 100% pixel-identical, ~85% less bandwidth in idle/collapsed!
-            pad = 48.0
+            pad = 48.0 + (self._refraction_pct / 100.0) * 28.0
             sub_x0 = max(0, int(math.floor((pill.left() - pad) * sx)))
             sub_y0 = 0 if (self._docked or self._drop_amt_spring.value > 0.02) else max(0, int(math.floor((pill.top() - pad) * sy)))
             sub_x1 = min(phys_w, int(math.ceil((pill.right() + pad) * sx)))
@@ -1455,6 +1467,7 @@ class LiquidIslandWidget(QOpenGLWidget):
         glUniform2f(self._uniforms["uDropPos"], float(self._drop_pos.x()), float(self._drop_pos.y()))
         glUniform1f(self._uniforms["uDropAmt"], float(max(0.0, min(1.0, self._drop_amt_spring.value))))
         glUniform1f(self._uniforms["uRipple"], float(self._merge_ripple_t if self._merge_ripple_t < 1.0 else 0.0))
+        glUniform1f(self._uniforms["uRefract"], float(self._refraction_pct) / 100.0)
 
         glBindBuffer(GL_ARRAY_BUFFER, self._vbo)
         glEnableVertexAttribArray(self._a_pos_loc)

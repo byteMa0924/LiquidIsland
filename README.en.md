@@ -4,7 +4,7 @@
 
 A minimalist **iOS 26 Liquid Glass** Dynamic Island for Windows 10/11, powered by **PyQt6 + a real-time OpenGL GLSL water-droplet optical refraction shader**.
 
-> Latest release: **[v2.2.0](https://github.com/byteMa0924/LiquidIsland/releases/latest)** — Single-instance wake-up, Screenshot / Recording mode (frozen backdrop), stealth top-right pin, liquid rubber-band collapse, Apple Music-style immersive scrolling lyrics, and persistent multi-monitor selection.
+> Latest release: **[v2.2.1](https://github.com/byteMa0924/LiquidIsland/releases/latest)** — Adds a live tray **Glass Refraction (`0%~100%`)** concentric rounded-rectangle slider, plus single-instance wake-up, Screenshot / Recording mode, stealth pin, liquid rubber-band collapse, immersive scrolling lyrics, and persistent multi-monitor selection.
 
 ## Key Features
 
@@ -30,7 +30,7 @@ A minimalist **iOS 26 Liquid Glass** Dynamic Island for Windows 10/11, powered b
   - **Screenshot / Recording Mode (Frozen Backdrop)**: captures and freezes a clean full-canvas backdrop before disabling `WDA_EXCLUDEFROMCAPTURE` and pausing fullscreen auto-hide, so Windows Snipping Tool, WeChat/QQ screenshot, or OBS can capture the Liquid Glass effect cleanly.
   - **Multi-Monitor Multi-Select & Persistence**: check 0, 1, or all monitors simultaneously in the tray menu (sharing one background worker) with automatic persistence across restarts.
   - **60 / 120 FPS Toggle (30 FPS Static Idle)**: `PreciseTimer` high-refresh animation with automatic 30 FPS idle throttling; combined with `GL_UNPACK_ROW_LENGTH` partial capture & GPU upload, total CPU usage stays around ~0.5% at 120 FPS.
-  - Inline tray **UI Font Size (`8pt ~ 16pt`)** slider and **Start with Windows** toggle, all persisted automatically.
+  - Inline tray **UI Font Size (`8pt ~ 16pt`)** and **Glass Refraction (`0% ~ 100%`)** live sliders (seamlessly tunable from `0%` flat clear glass to `100%` full-body concentric rounded-rectangle refraction with zero diagonal seams or fisheye distortion) plus a **Start with Windows** toggle, all persisted automatically.
 
 ## Quick Start (Windows 10/11)
 
@@ -66,7 +66,7 @@ python -m venv .venv
 | Drag near top-center & release | Top droplet emerges → two-droplet Metaball fusion → spring glide & optical water ripple |
 | Click song title (or compact cover) | Opens the current song directly in NetEase CloudMusic |
 | Scroll wheel on pill | Pops out spring-smoothed volume pill (click to mute, drag to adjust, hot-swap safe) |
-| Right-click system tray icon | Screenshot/recording mode, multi-monitor toggle (persisted), 60/120 FPS toggle, global UI font slider, Start with Windows, snap to top, reset card size |
+| Right-click system tray icon | Screenshot/recording mode, multi-monitor toggle (persisted), 60/120 FPS toggle, global UI font & glass refraction (`0%~100%`) sliders, Start with Windows, snap to top, reset card size |
 
 ## Acknowledgements
 
