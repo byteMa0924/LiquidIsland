@@ -119,19 +119,28 @@ def _save_settings(data: dict):
         pass
 
 
+def _resource_path(filename: str) -> str:
+    base = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
+    return os.path.join(base, filename)
+
+
 def make_tray_icon() -> QIcon:
+    ico_path = _resource_path("liquid_island.ico")
+    if os.path.isfile(ico_path):
+        icon = QIcon(ico_path)
+        if not icon.isNull():
+            return icon
+    # Fallback vector liquid bubble icon
     pix = QPixmap(64, 64)
     pix.fill(Qt.GlobalColor.transparent)
     p = QPainter(pix)
     p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-    p.setPen(QColor(210, 235, 255, 220))
-    p.setBrush(QColor(25, 38, 64, 215))
-    p.drawRoundedRect(6, 18, 52, 28, 14, 14)
+    p.setPen(QColor(220, 238, 255, 225))
+    p.setBrush(QColor(28, 34, 46, 235))
+    p.drawEllipse(6, 6, 52, 52)
     p.setPen(Qt.PenStyle.NoPen)
-    p.setBrush(QColor(110, 220, 255, 240))
-    p.drawEllipse(18, 26, 12, 12)
-    p.setBrush(QColor(255, 255, 255, 220))
-    p.drawRoundedRect(35, 29, 14, 6, 3, 3)
+    p.setBrush(QColor(255, 255, 255, 190))
+    p.drawEllipse(16, 14, 14, 10)
     p.end()
     return QIcon(pix)
 
@@ -249,8 +258,10 @@ def main():
 
     app.screenRemoved.connect(on_screen_removed)
 
-    # Clean System Tray Icon
-    tray = QSystemTrayIcon(make_tray_icon(), app)
+    # Clean System Tray Icon (matches the new Liquid Glass bubble app icon)
+    app_icon = make_tray_icon()
+    app.setWindowIcon(app_icon)
+    tray = QSystemTrayIcon(app_icon, app)
     tray.setToolTip("LiquidIsland 液态玻璃灵动岛")
 
     menu = QMenu()
