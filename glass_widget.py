@@ -951,9 +951,6 @@ class LiquidIslandWidget(QOpenGLWidget):
     def reveal_attention(self):
         """Bring the existing island to front with a gentle elastic ripple when re-launched."""
         self._fullscreen_hidden = False
-        self._capture_mode = bool(capture_mode)
-        self._capture_freeze_pending = bool(capture_mode)
-        self._refraction_pct = max(0, min(100, int(refraction_pct)))
         if not self.isVisible():
             self.show()
         self.raise_()
