@@ -1,5 +1,7 @@
 # LiquidIsland
 
+**简体中文** | [English](README.en.md)
+
 Windows 10/11 液态玻璃灵动岛（iOS 26 Liquid Glass 风格），基于 **PyQt6 + OpenGL GLSL 实时水滴光学折射着色器**打造。
 
 > 当前最新版本：**[v2.2.0](https://github.com/byteMa0924/LiquidIsland/releases/latest)** — 支持单实例唤醒、截图/录屏冻结背景模式、右上角无痕图钉固定、液态橡皮筋收回、大海报沉浸式滚动歌词与多屏状态记忆。
