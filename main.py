@@ -2,14 +2,18 @@
 LiquidIsland — Minimalist iOS 26 Liquid Glass Dynamic Island for Windows 11.
 Entry point + Multi-Monitor Manager + System Tray Icon.
 """
+import ctypes
+from ctypes import wintypes
 import json
 import os
 import sys
+import time
 import winreg
-from typing import Dict
+from typing import Dict, Optional
 
 from PyQt6.QtCore import Qt
 from PyQt6.QtGui import QAction, QColor, QGuiApplication, QIcon, QPainter, QPixmap, QSurfaceFormat
+from PyQt6.QtNetwork import QLocalServer, QLocalSocket
 from PyQt6.QtWidgets import (
     QApplication,
     QHBoxLayout,
@@ -27,6 +31,38 @@ from media_service import SMTCWorker, VolumeController
 
 _AUTOSTART_REG_PATH = r"Software\Microsoft\Windows\CurrentVersion\Run"
 _AUTOSTART_VALUE_NAME = "LiquidIsland"
+_SINGLE_INSTANCE_MUTEX = "Local\\LiquidIsland_SingleInstance_Mutex_v1"
+_SINGLE_INSTANCE_SERVER = "LiquidIsland_IPC_v1"
+_ERROR_ALREADY_EXISTS = 183
+
+_kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+_kernel32.CreateMutexW.argtypes = [wintypes.LPVOID, wintypes.BOOL, wintypes.LPCWSTR]
+_kernel32.CreateMutexW.restype = wintypes.HANDLE
+_kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+_kernel32.CloseHandle.restype = wintypes.BOOL
+
+
+def _acquire_single_instance_mutex() -> tuple[Optional[int], bool]:
+    """Acquire a per-user named Win32 mutex. Returns (handle, already_exists)."""
+    handle = _kernel32.CreateMutexW(None, False, _SINGLE_INSTANCE_MUTEX)
+    err = ctypes.get_last_error()
+    return (int(handle) if handle else None), (err == _ERROR_ALREADY_EXISTS)
+
+
+def _notify_running_instance(timeout_sec: float = 1.5) -> bool:
+    """Signal the already-running LiquidIsland instance to reveal itself."""
+    deadline = time.monotonic() + timeout_sec
+    while time.monotonic() < deadline:
+        sock = QLocalSocket()
+        sock.connectToServer(_SINGLE_INSTANCE_SERVER)
+        if sock.waitForConnected(150):
+            sock.write(b"ACTIVATE\n")
+            sock.flush()
+            sock.waitForBytesWritten(300)
+            sock.disconnectFromServer()
+            return True
+        time.sleep(0.08)
+    return False
 
 
 def _autostart_command() -> str:
@@ -101,6 +137,14 @@ def make_tray_icon() -> QIcon:
 
 
 def main():
+    # Single-instance guard: if already running, wake the existing instance and exit immediately.
+    mutex_handle, already_exists = _acquire_single_instance_mutex()
+    if already_exists:
+        _notify_running_instance()
+        if mutex_handle:
+            _kernel32.CloseHandle(mutex_handle)
+        sys.exit(0)
+
     # Must set OpenGL alpha buffer BEFORE creating QApplication for true transparent GL!
     fmt = QSurfaceFormat()
     fmt.setAlphaBufferSize(8)
@@ -111,12 +155,18 @@ def main():
     app.setQuitOnLastWindowClosed(False)
     app.setApplicationName("LiquidIsland")
 
+    # IPC server so subsequent launches reveal the existing instance instead of spawning duplicates.
+    ipc_server = QLocalServer(app)
+    QLocalServer.removeServer(_SINGLE_INSTANCE_SERVER)
+    ipc_server.listen(_SINGLE_INSTANCE_SERVER)
+
     # Shared services across all screens (only 1 SMTC/lyrics/memory thread regardless of monitor count!)
     shared_smtc = SMTCWorker()
     shared_vol = VolumeController()
     settings = _load_settings()
     lyric_size_state = {"val": max(8, min(16, int(settings.get("lyric_font_size", 10))))}
     fps_state = {"val": 120 if int(settings.get("target_fps", 120)) >= 90 else 60}
+    capture_mode_state = {"val": False}
     saved_ew = settings.get("exp_w")
     saved_eh = settings.get("exp_h")
     exp_size_state = {
@@ -154,11 +204,12 @@ def main():
                 exp_size=exp_size_state["val"],
                 on_exp_size_changed=on_exp_size_changed,
                 target_fps=fps_state["val"],
+                capture_mode=capture_mode_state["val"],
             )
             islands[name] = w
         return w
 
-    def set_screen_enabled(sc, checked: bool):
+    def set_screen_enabled(sc, checked: bool, persist: bool = True):
         name = sc.name()
         if checked:
             enabled_screens.add(name)
@@ -169,11 +220,23 @@ def main():
             w = islands.get(name)
             if w is not None:
                 w.hide()
+        if persist:
+            settings["enabled_screens"] = sorted(enabled_screens)
+            _save_settings(settings)
 
-    # Enable primary screen by default on launch
-    primary = QGuiApplication.primaryScreen()
-    if primary:
-        set_screen_enabled(primary, True)
+    # Restore remembered multi-monitor selection (fallback to primary screen if none connected)
+    saved_screens = settings.get("enabled_screens")
+    restored_any = False
+    if isinstance(saved_screens, list) and saved_screens:
+        saved_set = {str(s) for s in saved_screens}
+        for sc in QGuiApplication.screens():
+            if sc.name() in saved_set:
+                set_screen_enabled(sc, True, persist=False)
+                restored_any = True
+    if not restored_any:
+        primary = QGuiApplication.primaryScreen()
+        if primary:
+            set_screen_enabled(primary, True, persist=False)
 
     # Clean up if a monitor is unplugged
     def on_screen_removed(sc):
@@ -279,7 +342,35 @@ def main():
     row.addWidget(lbl_val)
     lyric_size_action.setDefaultWidget(slider_box)
 
+    def activate_existing_instance():
+        targets = [sc for sc in QGuiApplication.screens() if sc.name() in enabled_screens]
+        if not targets:
+            prim = QGuiApplication.primaryScreen()
+            if prim is not None:
+                targets = [prim]
+                enabled_screens.add(prim.name())
+        for sc in targets:
+            w = ensure_island(sc)
+            w.reveal_attention()
+
+    def on_ipc_connection():
+        activated = False
+        while ipc_server.hasPendingConnections():
+            conn = ipc_server.nextPendingConnection()
+            if conn is None:
+                continue
+            conn.waitForReadyRead(100)
+            _ = conn.readAll()
+            conn.disconnectFromServer()
+            conn.deleteLater()
+            activated = True
+        if activated:
+            activate_existing_instance()
+
+    ipc_server.newConnection.connect(on_ipc_connection)
+
     def quit_all():
+        ipc_server.close()
         for w in list(islands.values()):
             w.close()
         shared_smtc.stop()
@@ -315,6 +406,17 @@ def main():
     fps_menu.addAction(act_fps_60)
     fps_menu.addAction(act_fps_120)
 
+    act_capture_mode = QAction("截图 / 录屏模式（冻结背景）", menu)
+    act_capture_mode.setCheckable(True)
+    act_capture_mode.setChecked(False)
+
+    def toggle_capture_mode(checked: bool):
+        capture_mode_state["val"] = checked
+        for isl in islands.values():
+            isl.set_capture_mode(checked)
+
+    act_capture_mode.toggled.connect(toggle_capture_mode)
+
     act_autostart = QAction("开机自动启动", menu)
     act_autostart.setCheckable(True)
     act_autostart.setChecked(_is_autostart_enabled())
@@ -323,6 +425,7 @@ def main():
     menu.addAction(act_toggle)
     menu.addAction(act_snap)
     menu.addAction(act_reset_size)
+    menu.addAction(act_capture_mode)
     menu.addMenu(screen_menu)
     menu.addMenu(fps_menu)
     menu.addSeparator()
@@ -337,7 +440,11 @@ def main():
     )
     tray.show()
 
-    sys.exit(app.exec())
+    exit_code = app.exec()
+    ipc_server.close()
+    if mutex_handle:
+        _kernel32.CloseHandle(mutex_handle)
+    sys.exit(exit_code)
 
 
 if __name__ == "__main__":

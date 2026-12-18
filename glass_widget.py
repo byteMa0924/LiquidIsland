@@ -102,6 +102,7 @@ from backdrop import (
     exclude_window_from_capture,
     get_window_physical_rect,
     is_fullscreen_app_active,
+    set_window_capture_excluded,
 )
 from media_service import MediaState, SMTCWorker, VolumeController
 
@@ -651,6 +652,7 @@ class LiquidIslandWidget(QOpenGLWidget):
         exp_size: Optional[Tuple[float, float]] = None,
         on_exp_size_changed: Optional[Callable[[float, float], None]] = None,
         target_fps: int = 120,
+        capture_mode: bool = False,
     ):
         super().__init__()
         self.setWindowFlags(
@@ -735,6 +737,7 @@ class LiquidIslandWidget(QOpenGLWidget):
         self._dragging = False
         self._drag_was_expanded = False
         self._press_on_jump_target = False
+        self._press_on_poster_stage = False
         self._drag_press_global = QPoint()
         self._drag_win_start = QPoint()
 
@@ -764,9 +767,19 @@ class LiquidIslandWidget(QOpenGLWidget):
         self._resize_press_pos = QPointF()
         self._resize_start_w = 418.0
         self._resize_start_h = 164.0
+        self._resize_orig_custom_w: Optional[float] = None
+        self._resize_orig_custom_h: Optional[float] = None
+        self._resize_squeeze: float = 0.0
 
-        # Click-to-expand & click-outside-to-collapse state
+        # Click-to-expand, click-outside-to-collapse & pin-to-stay-expanded state
         self._expanded = False
+        self._pinned = False
+        self._near_pin_zone = False
+        self._pin_vis_spring = Spring(0.0, stiffness=220.0, damping=24.0)
+        self._poster_lyrics_mode = False
+        self._poster_lyrics_spring = Spring(0.0, stiffness=210.0, damping=24.0)
+        self._poster_lrc_scroll_spring = Spring(0.0, stiffness=135.0, damping=20.0)
+        self._last_poster_track_key = ""
         self._idle_expanded = False
         self._press_to_expand = False
         self._prev_mouse_btn_down = False
@@ -777,10 +790,13 @@ class LiquidIslandWidget(QOpenGLWidget):
         self._hover_btn = ""
         self._hover_prog = False
         self._hover_jump = False
+        self._hover_stage = False
         self._hover_vol_speaker = False
 
         # Fullscreen & Mask tracking
         self._fullscreen_hidden = False
+        self._capture_mode = bool(capture_mode)
+        self._capture_freeze_pending = bool(capture_mode)
         self._last_frame_ts = time.monotonic()
         self._last_mask_rect = (0, 0, 0, 0)
 
@@ -788,8 +804,10 @@ class LiquidIslandWidget(QOpenGLWidget):
         self._btn_prev = QRectF()
         self._btn_play = QRectF()
         self._btn_next = QRectF()
+        self._btn_pin = QRectF()
         self._prog_rect = QRectF()
         self._cover_rect = QRectF()
+        self._poster_stage_rect = QRectF()
         self._title_rect = QRectF()
         self._vol_speaker_rect = QRectF()
         self._vol_bar_rect = QRectF()
@@ -824,6 +842,26 @@ class LiquidIslandWidget(QOpenGLWidget):
         if self._timer.isActive() and self._timer_is_high_fps:
             self._timer.setTimerType(Qt.TimerType.PreciseTimer)
             self._timer.setInterval(8 if self._target_fps >= 90 else 16)
+
+    def set_capture_mode(self, enabled: bool):
+        """Toggle screenshot/recording mode: freezes a clean full-canvas backdrop, disables WDA_EXCLUDEFROMCAPTURE & fullscreen auto-hide."""
+        enabled = bool(enabled)
+        if enabled == self._capture_mode:
+            return
+        self._capture_mode = enabled
+        if enabled:
+            self._fullscreen_hidden = False
+            self._capture_freeze_pending = True
+            # Keep excluded for 1 frame so paintGL grabs a clean full-canvas backdrop before exposing the window
+            set_window_capture_excluded(int(self.winId()), True)
+            if not self.isVisible():
+                self.show()
+            self.raise_()
+        else:
+            self._capture_freeze_pending = False
+            set_window_capture_excluded(int(self.winId()), True)
+        self._wake_high_fps()
+        self.update()
 
     def _sync_timer_fps(self, want_high_fps: bool):
         if want_high_fps:
@@ -899,6 +937,17 @@ class LiquidIslandWidget(QOpenGLWidget):
         self._w_spring.vel += 120.0
         self._h_spring.vel -= 42.0
 
+    def reveal_attention(self):
+        """Bring the existing island to front with a gentle elastic ripple when re-launched."""
+        self._fullscreen_hidden = False
+        self._capture_mode = bool(capture_mode)
+        self._capture_freeze_pending = bool(capture_mode)
+        if not self.isVisible():
+            self.show()
+        self.raise_()
+        self._wake_high_fps()
+        self._trigger_merge_ripple()
+
     def snap_to_top_center(self, screen=None, with_ripple: bool = False):
         """Dock the island cleanly at top-center of the given (or chosen/current/primary) monitor."""
         sc = screen or self._find_target_screen()
@@ -917,7 +966,10 @@ class LiquidIslandWidget(QOpenGLWidget):
         if self._docked:
             self.snap_to_top_center(self._find_target_screen())
         # Exclude our window from BitBlt desktop capture so refraction is 100% live & loop-free!
-        exclude_window_from_capture(int(self.winId()))
+        # In capture mode, keep excluded for the first frame to grab a clean full backdrop, then paintGL exposes it.
+        set_window_capture_excluded(int(self.winId()), True)
+        if self._capture_mode:
+            self._capture_freeze_pending = True
         if not self._timer.isActive():
             self._last_frame_ts = time.monotonic()
             self._timer_is_high_fps = True
@@ -989,9 +1041,13 @@ class LiquidIslandWidget(QOpenGLWidget):
 
     # ================= STATE & TICK =================
     def _check_system_state(self):
-        # 1. Fullscreen auto-hide on the monitor containing the island
+        # 1. Fullscreen auto-hide on the monitor containing the island (paused in screenshot/recording mode)
         screen = self.screen() or QGuiApplication.primaryScreen()
-        if screen and not self._dragging:
+        if self._capture_mode:
+            if self._fullscreen_hidden:
+                self._fullscreen_hidden = False
+                self.show()
+        elif screen and not self._dragging:
             dpr = screen.devicePixelRatio()
             geo = screen.geometry()
             mon_l = int(round(geo.x() * dpr))
@@ -1005,7 +1061,7 @@ class LiquidIslandWidget(QOpenGLWidget):
                     self.hide()
                 else:
                     self.show()
-                    exclude_window_from_capture(int(self.winId()))
+                    set_window_capture_excluded(int(self.winId()), True)
 
         # 2. Detect external volume key changes (ignore while user is dragging volume bar)
         if not self._scrubbing_vol:
@@ -1092,14 +1148,15 @@ class LiquidIslandWidget(QOpenGLWidget):
         self._media = self._smtc.get_state()
         self._update_cover_cache(self._media)
 
-        # Collapse expanded media card when user clicks anywhere OUTSIDE it (works across all apps/monitors)
+        # Collapse expanded media card when user clicks anywhere OUTSIDE it (unless pinned)
         if not self._media.active:
             self._expanded = False
+            self._pinned = False
         if self._expanded:
             l_down = bool(ctypes.windll.user32.GetAsyncKeyState(0x01) & 0x8000)
             r_down = bool(ctypes.windll.user32.GetAsyncKeyState(0x02) & 0x8000)
             btn_down = l_down or r_down
-            if btn_down and not self._prev_mouse_btn_down:
+            if btn_down and not self._prev_mouse_btn_down and not self._pinned:
                 if not self._dragging and not self._resizing_corner and not self._scrubbing_prog and not self._scrubbing_vol:
                     gpos = QCursor.pos()
                     pill_now = self._pill_rect().adjusted(-10, -10, 10, 10)
@@ -1111,9 +1168,11 @@ class LiquidIslandWidget(QOpenGLWidget):
                     )
                     if not inside_card:
                         self._expanded = False
+                        self._pinned = False
             self._prev_mouse_btn_down = btn_down
         else:
             self._prev_mouse_btn_down = False
+            self._pinned = False
 
         # Determine active target mode (strictly click-to-expand, NEVER hover-to-expand!)
         vol_active = (now < self._vol_show_until or self._scrubbing_vol) and not (self._expanded and self._media.active)
@@ -1160,14 +1219,27 @@ class LiquidIslandWidget(QOpenGLWidget):
             default_h = min(230.0, 164.0 + extra_h)
             target_w = self._custom_exp_w if self._custom_exp_w is not None else default_w
             target_h = self._custom_exp_h if self._custom_exp_h is not None else default_h
+            sq = self._resize_squeeze if self._resizing_corner else 0.0
+            if sq > 0.0:
+                # Rubber-band liquid squeeze preview as user drags past min height toward pill collapse
+                target_w = max(280.0, target_w - sq * 26.0)
+                target_h = max(96.0, target_h - sq * 48.0)
+                base_r = 28.0
+                target_r = base_r + (target_h * 0.5 - base_r) * (sq * 0.72)
+                self._top_spring.target = (8.0 * (1.0 - sq * 0.75)) if self._docked else 34.0
+                self._tension_spring.target = (10.0 * sq) if self._docked else 0.0
+                self._expand_spring.target = 1.0 - sq * 0.58
+                self._media_spring.target = (sq * 0.35) if has_media_playing else 0.0
+            else:
+                target_r = 28.0 if target_h < 250.0 else 32.0
+                self._top_spring.target = 8.0 if self._docked else 34.0
+                self._tension_spring.target = 0.0
+                self._expand_spring.target = 1.0
+                self._media_spring.target = 0.0
             self._w_spring.target = target_w
             self._h_spring.target = target_h
-            self._top_spring.target = 8.0 if self._docked else 34.0
-            self._r_spring.target = 28.0 if target_h < 250.0 else 32.0
-            self._tension_spring.target = 0.0
-            self._expand_spring.target = 1.0
+            self._r_spring.target = target_r
             self._vol_spring.target = 0.0
-            self._media_spring.target = 0.0
             self._idle_hover_spring.target = 0.0
         elif has_media_playing:
             # Mode 2: Playing Collapsed (Cover + Synced Scrolling Lyrics + Equalizer)
@@ -1200,6 +1272,20 @@ class LiquidIslandWidget(QOpenGLWidget):
 
         self._mouse_active_spring.target = 1.0 if (self._hovered or self._dragging) else 0.0
         self._vol_display_spring.target = 0.0 if self._vol_muted else self._vol_level
+        self._pin_vis_spring.target = (
+            1.0
+            if (want_expand and self._hovered and self._near_pin_zone and not self._dragging and not self._resizing_corner)
+            else 0.0
+        )
+        self._poster_lyrics_spring.target = 1.0 if (want_expand and self._poster_lyrics_mode) else 0.0
+        target_lrc_idx = float(max(0, self._media.lyric_index))
+        if self._media.track_key != self._last_poster_track_key:
+            self._last_poster_track_key = self._media.track_key
+            self._poster_lrc_scroll_spring.value = target_lrc_idx
+            self._poster_lrc_scroll_spring.target = target_lrc_idx
+            self._poster_lrc_scroll_spring.vel = 0.0
+        else:
+            self._poster_lrc_scroll_spring.target = target_lrc_idx
 
         springs = (
             self._w_spring,
@@ -1214,6 +1300,9 @@ class LiquidIslandWidget(QOpenGLWidget):
             self._mouse_active_spring,
             self._vol_display_spring,
             self._drop_amt_spring,
+            self._pin_vis_spring,
+            self._poster_lyrics_spring,
+            self._poster_lrc_scroll_spring,
         )
         any_spring_moving = False
         for sp in springs:
@@ -1304,8 +1393,11 @@ class LiquidIslandWidget(QOpenGLWidget):
         glActiveTexture(GL_TEXTURE0)
         glBindTexture(GL_TEXTURE_2D, self._tex)
 
-        if phys_w != self._tex_w or phys_h != self._tex_h:
-            # First frame or DPI change: full capture & texture allocation
+        if self._capture_mode and not self._capture_freeze_pending and self._tex_w > 0 and self._tex_h > 0:
+            # Frozen clean backdrop in screenshot/recording mode — skip BitBlt to prevent feedback loop
+            pass
+        elif self._capture_freeze_pending or phys_w != self._tex_w or phys_h != self._tex_h:
+            # First frame, DPI change, or entering screenshot mode: full clean capture & texture allocation
             lum_rect = (
                 int(pill.left() * sx),
                 int(pill.top() * sy),
@@ -1318,6 +1410,9 @@ class LiquidIslandWidget(QOpenGLWidget):
             glPixelStorei(GL_UNPACK_ROW_LENGTH, self._capturer.stride_pixels)
             glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, phys_w, phys_h, 0, GL_BGRA, GL_UNSIGNED_BYTE, bgra)
             glPixelStorei(GL_UNPACK_ROW_LENGTH, 0)
+            if self._capture_freeze_pending:
+                self._capture_freeze_pending = False
+                set_window_capture_excluded(int(self.winId()), False)
         else:
             # Sub-rect BitBlt + partial glTexSubImage2D: 100% pixel-identical, ~85% less bandwidth in idle/collapsed!
             pad = 48.0
@@ -1580,6 +1675,7 @@ class LiquidIslandWidget(QOpenGLWidget):
         poster_t = max(0.0, min(1.0, (pill.height() - 210.0) / 60.0))
         self._card_vol_speaker_rect = QRectF()
         self._card_vol_bar_rect = QRectF()
+        self._poster_stage_rect = QRectF()
 
         if poster_t < 0.98:
             self._paint_expanded_compact(
@@ -1588,6 +1684,20 @@ class LiquidIslandWidget(QOpenGLWidget):
         if poster_t > 0.02:
             self._paint_expanded_poster(
                 painter, pill, primary, secondary, halo, track_bg, track_fg, fade_in * poster_t
+            )
+
+        # Top-right floating Pin control: completely invisible until cursor approaches top-right
+        pin_sz = 26.0
+        self._btn_pin = QRectF(pill.right() - 16.0 - pin_sz, pill.top() + 16.0, pin_sz, pin_sz)
+        pin_alpha = fade_in * max(0.0, min(1.0, self._pin_vis_spring.value))
+        if pin_alpha > 0.01:
+            painter.setOpacity(pin_alpha)
+            self._draw_pin_icon(
+                painter,
+                self._btn_pin,
+                primary,
+                pinned=self._pinned,
+                hovered=(self._hover_btn == "pin"),
             )
 
         # Delicate glass corner grip arc only on the corner being hovered or actively resized
@@ -1799,26 +1909,43 @@ class LiquidIslandWidget(QOpenGLWidget):
         cov_x = pill.center().x() - cov_size * 0.5
         cov_y = pill.top() + 20.0
         cov_rect = QRectF(cov_x, cov_y, cov_size, cov_size)
+        stage_rect = QRectF(pill.left() + pad_x, cov_y, inner_w, float(cov_size))
         self._cover_rect = cov_rect
+        if fade_in > 0.4:
+            self._poster_stage_rect = stage_rect
 
-        cov_pix = self._get_rounded_cover(cov_size, 18.0)
-        painter.drawPixmap(cov_rect, cov_pix, QRectF(0, 0, cov_pix.width(), cov_pix.height()))
-        if self._hover_jump:
-            painter.setPen(QPen(QColor(255, 255, 255, 165), 1.6))
-            painter.setBrush(QColor(255, 255, 255, 20))
-            painter.drawRoundedRect(cov_rect.adjusted(0.5, 0.5, -0.5, -0.5), 18.0, 18.0)
+        lrc_t = max(0.0, min(1.0, self._poster_lyrics_spring.value))
+        # 1) Album Art layer (cross-fades & subtly scales out when switching to immersive lyrics)
+        if lrc_t < 0.99:
+            cov_alpha = fade_in * (1.0 - lrc_t)
+            shrink = cov_size * 0.045 * lrc_t
+            draw_cov_rect = cov_rect.adjusted(shrink, shrink, -shrink, -shrink)
+            painter.setOpacity(cov_alpha)
+            cov_pix = self._get_rounded_cover(cov_size, 18.0)
+            painter.drawPixmap(draw_cov_rect, cov_pix, QRectF(0, 0, cov_pix.width(), cov_pix.height()))
+            if self._hover_stage and lrc_t < 0.25:
+                painter.setPen(QPen(QColor(255, 255, 255, 155), 1.5))
+                painter.setBrush(QColor(255, 255, 255, 18))
+                painter.drawRoundedRect(draw_cov_rect.adjusted(0.5, 0.5, -0.5, -0.5), 18.0, 18.0)
 
-        # Lyric / Title row + Right Equalizer (just like iOS 26 Control Center card)
+        # 2) Apple Music style Immersive Scrolling Lyrics layer
+        if lrc_t > 0.01:
+            self._paint_poster_scrolling_lyrics(
+                painter, stage_rect, primary, secondary, halo, fade_in * lrc_t
+            )
+
+        painter.setOpacity(fade_in)
+
+        # Lyric / Title row (full width — clicking jumps to NetEase song page)
         fd = max(0, self._lyric_font_size - 10)
         top_line_h = 22.0 + fd * 2.0
         sub_line_h = 18.0 + fd * 1.6
         info_y = cov_rect.bottom() + 12.0
-        eq_reserve = 34.0
-        info_w = max(60.0, inner_w - eq_reserve)
+        info_w = max(60.0, inner_w)
         self._title_rect = QRectF(pill.left() + pad_x - 4, info_y - 2, info_w + 4, top_line_h + sub_line_h + 4)
         if self._hover_jump:
             painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(QColor(255, 255, 255, 22))
+            painter.setBrush(QColor(255, 255, 255, 26 if self._lum_smooth <= 0.62 else 22))
             painter.drawRoundedRect(self._title_rect, 8.0, 8.0)
 
         art_alb = (
@@ -1826,7 +1953,7 @@ class LiquidIslandWidget(QOpenGLWidget):
             if (self._media.artist and self._media.album)
             else (self._media.artist or self._media.album or self._media.app_name or "正在播放")
         )
-        if self._media.has_lyrics and self._media.lyric_line:
+        if not self._poster_lyrics_mode and self._media.has_lyrics and self._media.lyric_line:
             top_line = self._media.lyric_line
             sub_line = f"{self._media.title} — {art_alb}" if self._media.title else art_alb
             top_font = self._font_lyric_pill
@@ -1836,7 +1963,7 @@ class LiquidIslandWidget(QOpenGLWidget):
             top_font = self._font_title
 
         ease = 1.0 - (1.0 - self._lyric_anim_t) ** 3
-        slide_y = (1.0 - ease) * 5.0 if (self._media.has_lyrics and self._media.lyric_line) else 0.0
+        slide_y = (1.0 - ease) * 5.0 if (not self._poster_lyrics_mode and self._media.has_lyrics and self._media.lyric_line) else 0.0
 
         painter.setFont(top_font)
         top_elided = QFontMetrics(top_font).elidedText(top_line, Qt.TextElideMode.ElideRight, int(info_w))
@@ -1859,16 +1986,6 @@ class LiquidIslandWidget(QOpenGLWidget):
             secondary,
             halo,
         )
-
-        # Animated equalizer bars on right of title row
-        eq_x = pill.right() - pad_x - 22.0
-        eq_cy = info_y + (top_line_h + sub_line_h) * 0.48
-        t = time.monotonic() * 6.5 if self._media.is_playing else 0.0
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(primary)
-        for i in range(4):
-            bar_h = (4.0 + (math.sin(t + i * 1.35) * 0.5 + 0.5) * 11.0) if self._media.is_playing else 4.0
-            painter.drawRoundedRect(QRectF(eq_x + i * 5.2, eq_cy - bar_h * 0.5, 2.8, bar_h), 1.4, 1.4)
 
         # Full-width Progress Bar + Elapsed / Remaining Time
         dur = self._media.duration
@@ -1964,6 +2081,131 @@ class LiquidIslandWidget(QOpenGLWidget):
 
             self._draw_speaker_icon(painter, QPointF(pill.right() - pad_x - 9, vy), secondary, False)
 
+    def _paint_poster_scrolling_lyrics(
+        self,
+        painter: QPainter,
+        stage_rect: QRectF,
+        primary: QColor,
+        secondary: QColor,
+        halo: QColor,
+        opacity: float,
+    ):
+        """Render Apple Music style centered scrolling lyrics with smooth top/bottom feathered fade."""
+        w_int = max(40, int(math.ceil(stage_rect.width())))
+        h_int = max(40, int(math.ceil(stage_rect.height())))
+        dpr = 2
+
+        img = QImage(w_int * dpr, h_int * dpr, QImage.Format.Format_ARGB32_Premultiplied)
+        img.setDevicePixelRatio(dpr)
+        img.fill(Qt.GlobalColor.transparent)
+
+        tp = QPainter(img)
+        tp.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        tp.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
+
+        lines = self._media.lyric_lines
+        if not self._media.has_lyrics or not lines:
+            base_pt = max(10, self._lyric_font_size)
+            f_main = QFont("Microsoft YaHei UI", base_pt + 1, QFont.Weight.DemiBold)
+            f_hint = QFont("Microsoft YaHei UI", max(8, base_pt - 1), QFont.Weight.Normal)
+            tp.setFont(f_main)
+            self._draw_crisp_text(
+                tp,
+                QRectF(8, h_int * 0.5 - 22, w_int - 16, 24),
+                int(Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter),
+                "纯音乐 / 暂无同步歌词",
+                primary,
+                halo,
+            )
+            hint_col = QColor(secondary)
+            hint_col.setAlpha(int(hint_col.alpha() * 0.72))
+            tp.setFont(f_hint)
+            self._draw_crisp_text(
+                tp,
+                QRectF(8, h_int * 0.5 + 4, w_int - 16, 20),
+                int(Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter),
+                "点击返回封面",
+                hint_col,
+                halo,
+            )
+            tp.end()
+            painter.save()
+            painter.setOpacity(opacity)
+            painter.drawImage(stage_rect.topLeft(), img)
+            painter.restore()
+            return
+
+        scroll_idx = self._poster_lrc_scroll_spring.value
+        base_pt = max(9, self._lyric_font_size)
+        line_step = max(30.0, min(42.0, 22.0 + base_pt * 1.45))
+        center_y = h_int * 0.48
+        n_lines = len(lines)
+        start_i = max(0, int(math.floor(scroll_idx)) - 4)
+        end_i = min(n_lines - 1, int(math.ceil(scroll_idx)) + 4)
+
+        f_active = QFont("Microsoft YaHei UI", base_pt + 3, QFont.Weight.Bold)
+        f_other = QFont("Microsoft YaHei UI", base_pt, QFont.Weight.Medium)
+        fm_active = QFontMetrics(f_active)
+        fm_other = QFontMetrics(f_other)
+        text_w = max(40.0, w_int - 16.0)
+
+        for i in range(start_i, end_i + 1):
+            txt = lines[i][1]
+            if not txt:
+                continue
+            d = i - scroll_idx
+            ad = abs(d)
+            cy = center_y + d * line_step
+            if cy < -line_step or cy > h_int + line_step:
+                continue
+
+            focus = max(0.0, 1.0 - ad)
+            if focus > 0.45:
+                font = f_active
+                fm = fm_active
+                col = QColor(primary)
+                line_alpha = 0.72 + 0.28 * focus
+            else:
+                font = f_other
+                fm = fm_other
+                col = QColor(secondary)
+                line_alpha = max(0.18, 0.72 - (ad - 0.55) * 0.26)
+
+            col.setAlpha(int(max(0, min(255, col.alpha() * line_alpha))))
+            elided = fm.elidedText(txt, Qt.TextElideMode.ElideRight, int(text_w))
+
+            tp.save()
+            scale = 1.0 + 0.05 * focus
+            tp.translate(w_int * 0.5, cy)
+            tp.scale(scale, scale)
+            tp.setFont(font)
+            line_h = line_step * 0.96
+            self._draw_crisp_text(
+                tp,
+                QRectF(-text_w * 0.5, -line_h * 0.5, text_w, line_h),
+                int(Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter),
+                elided,
+                col,
+                halo,
+            )
+            tp.restore()
+
+        # Soft vertical feathered mask so lines dissolve gracefully at top & bottom edges
+        tp.setCompositionMode(QPainter.CompositionMode.CompositionMode_DestinationIn)
+        fade = QLinearGradient(0, 0, 0, h_int)
+        edge = min(0.24, 34.0 / max(1.0, float(h_int)))
+        fade.setColorAt(0.0, QColor(0, 0, 0, 0))
+        fade.setColorAt(edge, QColor(0, 0, 0, 255))
+        fade.setColorAt(1.0 - edge, QColor(0, 0, 0, 255))
+        fade.setColorAt(1.0, QColor(0, 0, 0, 0))
+        tp.fillRect(0, 0, w_int, h_int, fade)
+        tp.end()
+
+        painter.save()
+        painter.setOpacity(opacity)
+        painter.drawImage(stage_rect.topLeft(), img)
+        painter.restore()
+
     def _paint_volume_ui(
         self,
         painter: QPainter,
@@ -2055,6 +2297,67 @@ class LiquidIslandWidget(QOpenGLWidget):
             path.closeSubpath()
             painter.drawPath(path)
 
+    def _draw_pin_icon(self, painter: QPainter, rect: QRectF, col: QColor, pinned: bool, hovered: bool):
+        """Draw a crisp Apple SF-Symbols-inspired 45-degree pushpin (outline when unpinned, filled when pinned)."""
+        c = rect.center()
+        r = min(rect.width(), rect.height()) * 0.5
+        is_light_bg = self._lum_smooth > 0.62
+
+        # Subtle frosted circular pill backdrop on hover or when pinned
+        if hovered or pinned:
+            if is_light_bg:
+                bg_alpha = 40 if hovered else 24
+                border_alpha = 72 if hovered else 42
+                bg_col = QColor(20, 26, 36, bg_alpha)
+                border_col = QColor(20, 26, 36, border_alpha)
+            else:
+                bg_alpha = 56 if hovered else 36
+                border_alpha = 115 if hovered else 70
+                bg_col = QColor(255, 255, 255, bg_alpha)
+                border_col = QColor(255, 255, 255, border_alpha)
+            painter.setPen(QPen(border_col, 1.0))
+            painter.setBrush(bg_col)
+            painter.drawEllipse(c, r - 0.8, r - 0.8)
+
+        painter.save()
+        painter.translate(c)
+        painter.rotate(42.0)
+
+        # Pin head + tapered waist + collar (centered neatly inside 26x26)
+        body = QPainterPath()
+        body.moveTo(-3.2, -6.2)
+        body.lineTo(3.2, -6.2)
+        body.quadTo(3.8, -6.2, 3.8, -5.5)
+        body.quadTo(3.8, -4.7, 2.6, -4.4)
+        body.lineTo(2.1, -0.8)
+        body.quadTo(4.2, -0.2, 4.4, 1.4)
+        body.lineTo(-4.4, 1.4)
+        body.quadTo(-4.2, -0.2, -2.1, -0.8)
+        body.lineTo(-2.6, -4.4)
+        body.quadTo(-3.8, -4.7, -3.8, -5.5)
+        body.quadTo(-3.8, -6.2, -3.2, -6.2)
+        body.closeSubpath()
+
+        icon_col = QColor(col)
+        if not pinned and not hovered:
+            icon_col.setAlpha(int(icon_col.alpha() * 0.82))
+
+        if pinned:
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(icon_col)
+            painter.drawPath(body)
+            needle_pen = QPen(icon_col, 1.65, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap)
+            painter.setPen(needle_pen)
+            painter.drawLine(QPointF(0.0, 1.2), QPointF(0.0, 6.4))
+        else:
+            outline_pen = QPen(icon_col, 1.35, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
+            painter.setPen(outline_pen)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawPath(body)
+            painter.drawLine(QPointF(0.0, 1.5), QPointF(0.0, 6.3))
+
+        painter.restore()
+
     def _draw_speaker_icon(self, painter: QPainter, c: QPointF, col: QColor, muted: bool):
         painter.setPen(Qt.PenStyle.NoPen)
         painter.setBrush(col)
@@ -2139,14 +2442,33 @@ class LiquidIslandWidget(QOpenGLWidget):
         pos = event.position()
         self._mouse_pos = pos
 
-        # 0. Active 4-corner stepless resize
+        # 0. Active 4-corner stepless resize (rubber-band squeeze below min height -> silky morph into pill & unpin!)
         if self._resizing_corner:
             dx = pos.x() - self._resize_press_pos.x()
             dy = pos.y() - self._resize_press_pos.y()
             dw = (2.0 * dx) if ("r" in self._resizing_corner) else (-2.0 * dx)
             dh = dy if ("b" in self._resizing_corner) else (-dy)
+            raw_h = self._resize_start_h + dh
+            if raw_h < 48.0:
+                # Restoring previous custom size so next expand keeps user's preferred card dimensions
+                self._custom_exp_w = self._resize_orig_custom_w
+                self._custom_exp_h = self._resize_orig_custom_h
+                self._resize_squeeze = 0.0
+                self._resizing_corner = ""
+                self._expanded = False
+                self._pinned = False
+                self._near_pin_zone = False
+                # Carry inward momentum seamlessly from the squeezed card straight into the pill
+                self._h_spring.vel -= 220.0
+                self.setCursor(Qt.CursorShape.ArrowCursor)
+                return
+            if raw_h < 156.0:
+                sq = max(0.0, min(1.0, (156.0 - raw_h) / (156.0 - 48.0)))
+                self._resize_squeeze = sq ** 0.85
+            else:
+                self._resize_squeeze = 0.0
             self._custom_exp_w = max(300.0, min(480.0, self._resize_start_w + dw))
-            self._custom_exp_h = max(156.0, min(440.0, self._resize_start_h + dh))
+            self._custom_exp_h = max(156.0, min(440.0, raw_h))
             return
 
         # 1. Active progress bar drag
@@ -2230,19 +2552,25 @@ class LiquidIslandWidget(QOpenGLWidget):
                 return
 
         # 4. Hover hit-testing (visual cursor/highlight hints only — never triggers expand!)
-        pill = self._pill_rect().adjusted(-12, -6, 12, 12)
+        pill_raw = self._pill_rect()
+        pill = pill_raw.adjusted(-12, -6, 12, 12)
         self._hovered = pill.contains(pos)
+        pin_zone = QRectF(pill_raw.right() - 72.0, pill_raw.top() - 4.0, 78.0, 64.0)
+        self._near_pin_zone = (self._expand_spring.value > 0.5) and pin_zone.contains(pos)
 
         self._hover_btn = ""
         self._hover_prog = False
         self._hover_jump = False
+        self._hover_stage = False
         self._hover_vol_speaker = False
-        self._hover_corner = self._hit_resize_corner(pos, self._pill_rect())
+        self._hover_corner = self._hit_resize_corner(pos, pill_raw)
 
         if self._vol_spring.value > 0.45:
             self._hover_vol_speaker = self._vol_speaker_rect.contains(pos)
         elif self._expand_spring.value > 0.5 and not self._hover_corner:
-            if self._btn_prev.contains(pos):
+            if not self._btn_pin.isEmpty() and self._btn_pin.contains(pos):
+                self._hover_btn = "pin"
+            elif self._btn_prev.contains(pos):
                 self._hover_btn = "prev"
             elif self._btn_play.contains(pos):
                 self._hover_btn = "play"
@@ -2252,7 +2580,9 @@ class LiquidIslandWidget(QOpenGLWidget):
                 self._hover_prog = True
             elif not self._card_vol_speaker_rect.isEmpty() and self._card_vol_speaker_rect.contains(pos):
                 self._hover_vol_speaker = True
-            elif self._cover_rect.contains(pos) or self._title_rect.contains(pos):
+            elif not self._poster_stage_rect.isEmpty() and self._poster_stage_rect.contains(pos):
+                self._hover_stage = True
+            elif self._title_rect.contains(pos) or (self._poster_stage_rect.isEmpty() and self._cover_rect.contains(pos)):
                 self._hover_jump = True
 
         # Update cursor hint for interactive controls & 4-corner stepless resize
@@ -2264,6 +2594,7 @@ class LiquidIslandWidget(QOpenGLWidget):
             self._hover_btn
             or self._hover_prog
             or self._hover_jump
+            or self._hover_stage
             or self._hover_vol_speaker
             or (self._vol_spring.value > 0.45 and self._vol_bar_rect.contains(pos))
             or (self._expand_spring.value > 0.5 and not self._card_vol_bar_rect.isEmpty() and self._card_vol_bar_rect.contains(pos))
@@ -2276,9 +2607,11 @@ class LiquidIslandWidget(QOpenGLWidget):
     def leaveEvent(self, event):
         if not self._dragging and not self._scrubbing_prog and not self._scrubbing_vol and not self._resizing_corner:
             self._hovered = False
+            self._near_pin_zone = False
             self._hover_btn = ""
             self._hover_prog = False
             self._hover_jump = False
+            self._hover_stage = False
             self._hover_vol_speaker = False
             self._hover_corner = ""
             self.setCursor(Qt.CursorShape.ArrowCursor)
@@ -2289,6 +2622,7 @@ class LiquidIslandWidget(QOpenGLWidget):
         self._wake_high_fps()
         pos = event.position()
         self._press_on_jump_target = False
+        self._press_on_poster_stage = False
         self._press_to_expand = False
 
         # 0. 4-corner stepless card resize
@@ -2298,6 +2632,8 @@ class LiquidIslandWidget(QOpenGLWidget):
             self._resize_press_pos = pos
             self._resize_start_w = self._w_spring.value
             self._resize_start_h = self._h_spring.value
+            self._resize_orig_custom_w = self._custom_exp_w
+            self._resize_orig_custom_h = self._custom_exp_h
             return
 
         # 1. Volume pill controls
@@ -2311,8 +2647,11 @@ class LiquidIslandWidget(QOpenGLWidget):
                 self._apply_vol_scrub(pos.x(), self._vol_bar_rect)
                 return
 
-        # 2. Expanded media controls, inline poster volume & progress scrub
+        # 2. Expanded media controls, pin, inline poster volume & progress scrub
         if self._expand_spring.value > 0.5 and self._media.active:
+            if not self._btn_pin.isEmpty() and self._btn_pin.contains(pos):
+                self._pinned = not self._pinned
+                return
             if self._btn_prev.contains(pos):
                 self._smtc.send_command("prev")
                 return
@@ -2333,7 +2672,9 @@ class LiquidIslandWidget(QOpenGLWidget):
                 self._scrubbing_vol = True
                 self._apply_vol_scrub(pos.x(), self._card_vol_bar_rect)
                 return
-            if self._cover_rect.contains(pos) or self._title_rect.contains(pos):
+            if not self._poster_stage_rect.isEmpty() and self._poster_stage_rect.contains(pos):
+                self._press_on_poster_stage = True
+            elif self._title_rect.contains(pos) or (self._poster_stage_rect.isEmpty() and self._cover_rect.contains(pos)):
                 self._press_on_jump_target = True
 
         # 3. Otherwise start potential window drag (or click-to-expand if released without dragging!)
@@ -2351,6 +2692,7 @@ class LiquidIslandWidget(QOpenGLWidget):
             return
         if self._resizing_corner:
             self._resizing_corner = ""
+            self._resize_squeeze = 0.0
             if self._on_exp_size_changed and self._custom_exp_w is not None and self._custom_exp_h is not None:
                 self._on_exp_size_changed(self._custom_exp_w, self._custom_exp_h)
             return
@@ -2362,11 +2704,15 @@ class LiquidIslandWidget(QOpenGLWidget):
         # Single click (without drag) on collapsed media pill expands the card (idle click reserved for future)
         if self._press_to_expand and not self._dragging and self._media.active:
             self._expanded = True
-        # Single click (without drag) on cover or song title jumps to NetEase song page!
+        # Single click (without drag) on poster cover / lyrics stage toggles immersive scrolling lyrics!
+        elif self._press_on_poster_stage and not self._dragging and self._expand_spring.value > 0.5:
+            self._poster_lyrics_mode = not self._poster_lyrics_mode
+        # Single click (without drag) on song title (or compact cover) jumps to NetEase song page!
         elif self._press_on_jump_target and not self._dragging and self._expand_spring.value > 0.5:
             self._open_netease_song_page()
         self._press_to_expand = False
         self._press_on_jump_target = False
+        self._press_on_poster_stage = False
         self._drag_pending = False
         self._dragging = False
         self._drag_was_expanded = False
@@ -2400,7 +2746,8 @@ class LiquidIslandWidget(QOpenGLWidget):
             return
         # Ignore double-clicks on buttons / progress / cover / title / volume controls
         if self._expand_spring.value > 0.5 and (
-            self._btn_prev.contains(pos)
+            self._btn_pin.contains(pos)
+            or self._btn_prev.contains(pos)
             or self._btn_play.contains(pos)
             or self._btn_next.contains(pos)
             or self._prog_rect.contains(pos)

@@ -85,12 +85,18 @@ class RECT(ctypes.Structure):
     ]
 
 
-def exclude_window_from_capture(hwnd: int) -> bool:
-    """Make this window invisible to BitBlt / desktop capture so refraction never loops."""
+def set_window_capture_excluded(hwnd: int, excluded: bool) -> bool:
+    """Toggle WDA_EXCLUDEFROMCAPTURE so the window is either hidden from or visible to screen capture."""
     try:
-        return bool(user32.SetWindowDisplayAffinity(wintypes.HWND(hwnd), wintypes.DWORD(WDA_EXCLUDEFROMCAPTURE)))
+        affinity = WDA_EXCLUDEFROMCAPTURE if excluded else WDA_NONE
+        return bool(user32.SetWindowDisplayAffinity(wintypes.HWND(hwnd), wintypes.DWORD(affinity)))
     except Exception:
         return False
+
+
+def exclude_window_from_capture(hwnd: int) -> bool:
+    """Make this window invisible to BitBlt / desktop capture so refraction never loops."""
+    return set_window_capture_excluded(hwnd, True)
 
 
 def get_window_physical_rect(hwnd: int) -> Optional[Tuple[int, int, int, int]]:

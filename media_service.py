@@ -74,6 +74,7 @@ class MediaState:
     next_lyric_line: str = ""
     lyric_index: int = -1
     has_lyrics: bool = False
+    lyric_lines: Optional[List[Tuple[float, str]]] = None
 
     def live_position(self) -> float:
         if not self.active:
@@ -131,14 +132,14 @@ class LyricManager:
             daemon=True,
         ).start()
 
-    def get_line(self, track_key: str, pos_sec: float) -> Tuple[str, str, int, bool, float, Optional[int]]:
+    def get_line(self, track_key: str, pos_sec: float) -> Tuple[str, str, int, bool, float, Optional[int], Optional[List[Tuple[float, str]]]]:
         with self._lock:
             meta = self._cache.get(track_key)
         if not meta:
-            return "", "", -1, False, 0.0, None
+            return "", "", -1, False, 0.0, None, None
         lines = meta.lines
         if not lines:
-            return "", "", -1, False, meta.duration, meta.song_id
+            return "", "", -1, False, meta.duration, meta.song_id, None
 
         # Crisp +0.18s visual lead matches real-time NetEase memory position & SMTC timeline right on the beat
         t = pos_sec + 0.18
@@ -149,10 +150,10 @@ class LyricManager:
             else:
                 break
         if idx < 0:
-            return lines[0][1], (lines[1][1] if len(lines) > 1 else ""), 0, True, meta.duration, meta.song_id
+            return lines[0][1], (lines[1][1] if len(lines) > 1 else ""), 0, True, meta.duration, meta.song_id, lines
         cur = lines[idx][1]
         nxt = lines[idx + 1][1] if idx + 1 < len(lines) else ""
-        return cur, nxt, idx, True, meta.duration, meta.song_id
+        return cur, nxt, idx, True, meta.duration, meta.song_id, lines
 
     def _fetch_worker(
         self,
@@ -452,16 +453,17 @@ class SMTCWorker:
                 track_key=self._state.track_key,
             )
         if st.active and st.track_key:
-            cur, nxt, idx, has, fallback_dur, lrc_song_id = self._lyrics.get_line(st.track_key, st.live_position())
+            cur, nxt, idx, has, fallback_dur, lrc_song_id, all_lines = self._lyrics.get_line(st.track_key, st.live_position())
             if not st.netease_song_id and lrc_song_id:
                 st.netease_song_id = lrc_song_id
             if st.duration <= 0.5 and fallback_dur > 0.5:
                 st.duration = fallback_dur
-                cur, nxt, idx, has, _, _ = self._lyrics.get_line(st.track_key, st.live_position())
+                cur, nxt, idx, has, _, _, all_lines = self._lyrics.get_line(st.track_key, st.live_position())
             st.lyric_line = cur
             st.next_lyric_line = nxt
             st.lyric_index = idx
             st.has_lyrics = has
+            st.lyric_lines = all_lines
         return st
 
     def send_command(self, cmd: str, arg: float = 0.0):
