@@ -4,12 +4,13 @@
 
 A minimalist **iOS 26 Liquid Glass** Dynamic Island for Windows 10/11, powered by **PyQt6 + a real-time OpenGL GLSL water-droplet optical refraction shader**.
 
-> Latest release: **[v2.2.1](https://github.com/byteMa0924/LiquidIsland/releases/latest)** — Adds a live tray **Glass Refraction (`0%~100%`)** concentric rounded-rectangle slider, plus single-instance wake-up, Screenshot / Recording mode, stealth pin, liquid rubber-band collapse, immersive scrolling lyrics, and persistent multi-monitor selection.
+> Latest release: **[v2.3.0](https://github.com/byteMa0924/LiquidIsland/releases/latest)** — Adds **Top-Down Real-Time Physics Water** mode (`84×84` live 2D shallow-water PDE, organic single-ring ripples, click depression & inertial drag slosh, 4× MSAA + B-Spline anti-aliasing) with live **Ocean Tint (`0%~100%`)** and **Ripple Frequency (`0%~100%`)** sliders.
 
 ## Key Features
 
-- **Crystal Water-Droplet Optical Refraction**:
-  - Dual-SDF ridge-free refraction field (`fieldR = minHalf`) + curved meniscus refraction + subtle surface magnification + 5-tap continuous spectral dispersion for crisp, clear liquid glass optics.
+- **Dual Material Modes: Crystal Liquid Glass × Real-Time Physics Ocean Surface**:
+  - **Liquid Glass**: Seamless concentric rounded-rectangle optical refraction + 5-tap continuous spectral dispersion, tunable live via the **Glass Refraction (`0% ~ 100%`)** slider from pure flat clear glass to full edge-to-center rectangular refraction (zero diagonal seams, zero fisheye).
+  - **Top-Down Ocean Surface (Real-Time Physics Water)**: Powered by a live `84×84` 2D shallow-water wave PDE (zero looping animation) featuring organic single-ring ripples, click-to-depress water physics, acceleration-driven inertial slosh, **4× MSAA + 4-tap B-Spline anti-aliasing**, and live **Ocean Tint (`0% ~ 100%`, `0%` = pure crystal-clear water)** & **Ripple Frequency (`0% ~ 100%`, `0%` = calm mirror)** sliders.
   - `WDA_EXCLUDEFROMCAPTURE` loop-free live desktop capture with local pill-area luminance sampling that automatically flips text between dark and light high-contrast themes.
 - **Two-Droplet Metaball Snap Fusion & Water Ripple**:
   - Drag any blank area to move freely across monitors (stays expanded while dragging). A hanging translucent droplet emerges at the top-center only when dragging close to the magnetic zone.
@@ -30,7 +31,7 @@ A minimalist **iOS 26 Liquid Glass** Dynamic Island for Windows 10/11, powered b
   - **Screenshot / Recording Mode (Frozen Backdrop)**: captures and freezes a clean full-canvas backdrop before disabling `WDA_EXCLUDEFROMCAPTURE` and pausing fullscreen auto-hide, so Windows Snipping Tool, WeChat/QQ screenshot, or OBS can capture the Liquid Glass effect cleanly.
   - **Multi-Monitor Multi-Select & Persistence**: check 0, 1, or all monitors simultaneously in the tray menu (sharing one background worker) with automatic persistence across restarts.
   - **60 / 120 FPS Toggle (30 FPS Static Idle)**: `PreciseTimer` high-refresh animation with automatic 30 FPS idle throttling; combined with `GL_UNPACK_ROW_LENGTH` partial capture & GPU upload, total CPU usage stays around ~0.5% at 120 FPS.
-  - Inline tray **UI Font Size (`8pt ~ 16pt`)** and **Glass Refraction (`0% ~ 100%`)** live sliders (seamlessly tunable from `0%` flat clear glass to `100%` full-body concentric rounded-rectangle refraction with zero diagonal seams or fisheye distortion) plus a **Start with Windows** toggle, all persisted automatically.
+  - Inline tray sliders for **UI Font Size (`8pt ~ 16pt`)**, **Glass Refraction (`0% ~ 100%`)**, **Ocean Tint (`0% ~ 100%`)**, and **Ripple Frequency (`0% ~ 100%`)**, plus **Material Style** and **Start with Windows** toggles — all persisted automatically.
 
 ## Quick Start (Windows 10/11)
 
@@ -66,7 +67,7 @@ python -m venv .venv
 | Drag near top-center & release | Top droplet emerges → two-droplet Metaball fusion → spring glide & optical water ripple |
 | Click song title (or compact cover) | Opens the current song directly in NetEase CloudMusic |
 | Scroll wheel on pill | Pops out spring-smoothed volume pill (click to mute, drag to adjust, hot-swap safe) |
-| Right-click system tray icon | Screenshot/recording mode, multi-monitor toggle (persisted), 60/120 FPS toggle, global UI font & glass refraction (`0%~100%`) sliders, Start with Windows, snap to top, reset card size |
+| Right-click system tray icon | Material style (Liquid Glass / Physics Ocean), screenshot/recording mode, multi-monitor toggle (persisted), 60/120 FPS toggle, live sliders (UI font, glass refraction, ocean tint, ripple frequency), Start with Windows, snap to top, reset card size |
 
 ## Acknowledgements
 

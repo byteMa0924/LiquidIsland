@@ -157,6 +157,7 @@ def main():
     # Must set OpenGL alpha buffer BEFORE creating QApplication for true transparent GL!
     fmt = QSurfaceFormat()
     fmt.setAlphaBufferSize(8)
+    fmt.setSamples(4)       # Hardware 4x MSAA anti-aliasing
     fmt.setSwapInterval(1)  # VSync silky 60fps+
     QSurfaceFormat.setDefaultFormat(fmt)
 
@@ -175,6 +176,9 @@ def main():
     settings = _load_settings()
     lyric_size_state = {"val": max(8, min(16, int(settings.get("lyric_font_size", 10))))}
     refraction_state = {"val": max(0, min(100, int(settings.get("refraction_pct", 50))))}
+    ocean_mode_state = {"val": bool(settings.get("ocean_mode", False))}
+    ocean_tint_state = {"val": max(0, min(100, int(settings.get("ocean_tint_pct", 0))))}
+    ocean_freq_state = {"val": max(0, min(100, int(settings.get("ocean_freq_pct", 50))))}
     fps_state = {"val": 120 if int(settings.get("target_fps", 120)) >= 90 else 60}
     capture_mode_state = {"val": False}
     saved_ew = settings.get("exp_w")
@@ -216,6 +220,9 @@ def main():
                 target_fps=fps_state["val"],
                 capture_mode=capture_mode_state["val"],
                 refraction_pct=refraction_state["val"],
+                ocean_mode=ocean_mode_state["val"],
+                ocean_tint_pct=ocean_tint_state["val"],
+                ocean_freq_pct=ocean_freq_state["val"],
             )
             islands[name] = w
         return w
@@ -386,6 +393,68 @@ def main():
     rrow.addWidget(lbl_ref_val)
     refract_action.setDefaultWidget(refract_box)
 
+    # Live ocean color tint slider (0% pure crystal clear water .. 100% deep tropical sapphire sea)
+    ocean_tint_action = QWidgetAction(menu)
+    tint_box = QWidget(menu)
+    trow = QHBoxLayout(tint_box)
+    trow.setContentsMargins(14, 6, 14, 6)
+    trow.setSpacing(8)
+    lbl_tint_title = QLabel("海面染色", tint_box)
+    tint_slider = QSlider(Qt.Orientation.Horizontal, tint_box)
+    tint_slider.setRange(0, 100)
+    tint_slider.setSingleStep(5)
+    tint_slider.setPageStep(10)
+    tint_slider.setFixedWidth(106)
+    tint_slider.setValue(ocean_tint_state["val"])
+    lbl_tint_val = QLabel(f"{ocean_tint_state['val']}%", tint_box)
+    lbl_tint_val.setFixedWidth(34)
+    lbl_tint_val.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+
+    def on_ocean_tint_changed(val: int):
+        ocean_tint_state["val"] = val
+        lbl_tint_val.setText(f"{val}%")
+        for w in islands.values():
+            w.set_ocean_tint_pct(val)
+        settings["ocean_tint_pct"] = val
+        _save_settings(settings)
+
+    tint_slider.valueChanged.connect(on_ocean_tint_changed)
+    trow.addWidget(lbl_tint_title)
+    trow.addWidget(tint_slider)
+    trow.addWidget(lbl_tint_val)
+    ocean_tint_action.setDefaultWidget(tint_box)
+
+    # Live ocean auto-ripple frequency slider (0% calm mirror .. 50% default .. 100% lively ripples)
+    ocean_freq_action = QWidgetAction(menu)
+    freq_box = QWidget(menu)
+    frow = QHBoxLayout(freq_box)
+    frow.setContentsMargins(14, 6, 14, 6)
+    frow.setSpacing(8)
+    lbl_freq_title = QLabel("水波频率", freq_box)
+    freq_slider = QSlider(Qt.Orientation.Horizontal, freq_box)
+    freq_slider.setRange(0, 100)
+    freq_slider.setSingleStep(5)
+    freq_slider.setPageStep(10)
+    freq_slider.setFixedWidth(106)
+    freq_slider.setValue(ocean_freq_state["val"])
+    lbl_freq_val = QLabel(f"{ocean_freq_state['val']}%", freq_box)
+    lbl_freq_val.setFixedWidth(34)
+    lbl_freq_val.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+
+    def on_ocean_freq_changed(val: int):
+        ocean_freq_state["val"] = val
+        lbl_freq_val.setText(f"{val}%")
+        for w in islands.values():
+            w.set_ocean_freq_pct(val)
+        settings["ocean_freq_pct"] = val
+        _save_settings(settings)
+
+    freq_slider.valueChanged.connect(on_ocean_freq_changed)
+    frow.addWidget(lbl_freq_title)
+    frow.addWidget(freq_slider)
+    frow.addWidget(lbl_freq_val)
+    ocean_freq_action.setDefaultWidget(freq_box)
+
     def activate_existing_instance():
         targets = [sc for sc in QGuiApplication.screens() if sc.name() in enabled_screens]
         if not targets:
@@ -426,6 +495,29 @@ def main():
 
     act_reset_size = QAction("恢复默认卡片大小", menu)
     act_reset_size.triggered.connect(lambda: on_exp_size_changed(0.0, 0.0))
+
+    # Surface material style submenu (Liquid Glass vs Top-Down Real-Time Ocean Surface)
+    style_menu = QMenu("材质风格", menu)
+    act_style_glass = QAction("液态玻璃（Liquid Glass）", style_menu)
+    act_style_glass.setCheckable(True)
+    act_style_ocean = QAction("俯视海面（实时波浪）", style_menu)
+    act_style_ocean.setCheckable(True)
+
+    def apply_ocean_mode(enabled: bool):
+        ocean_mode_state["val"] = enabled
+        act_style_glass.setChecked(not enabled)
+        act_style_ocean.setChecked(enabled)
+        for isl in islands.values():
+            isl.set_ocean_mode(enabled)
+        settings["ocean_mode"] = enabled
+        _save_settings(settings)
+
+    act_style_glass.setChecked(not ocean_mode_state["val"])
+    act_style_ocean.setChecked(ocean_mode_state["val"])
+    act_style_glass.triggered.connect(lambda: apply_ocean_mode(False))
+    act_style_ocean.triggered.connect(lambda: apply_ocean_mode(True))
+    style_menu.addAction(act_style_glass)
+    style_menu.addAction(act_style_ocean)
 
     # Active animation FPS submenu (60 FPS vs 120 FPS; static idle auto-throttles to 30 FPS)
     fps_menu = QMenu("动画帧率（静止 30 FPS）", menu)
@@ -470,11 +562,14 @@ def main():
     menu.addAction(act_snap)
     menu.addAction(act_reset_size)
     menu.addAction(act_capture_mode)
+    menu.addMenu(style_menu)
     menu.addMenu(screen_menu)
     menu.addMenu(fps_menu)
     menu.addSeparator()
     menu.addAction(lyric_size_action)
     menu.addAction(refract_action)
+    menu.addAction(ocean_tint_action)
+    menu.addAction(ocean_freq_action)
     menu.addSeparator()
     menu.addAction(act_autostart)
     menu.addSeparator()

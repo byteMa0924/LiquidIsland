@@ -11,6 +11,7 @@ True iOS 26 Liquid Glass Dynamic Island Widget (PyQt6 + OpenGL GLSL Optical Refr
 import ctypes
 import math
 import os
+import random
 import time
 import urllib.parse
 from datetime import datetime
@@ -30,10 +31,12 @@ from OpenGL.GL import (
     GL_LINEAR,
     GL_LINK_STATUS,
     GL_ONE_MINUS_SRC_ALPHA,
+    GL_RGBA,
     GL_RGBA8,
     GL_SRC_ALPHA,
     GL_STATIC_DRAW,
     GL_TEXTURE0,
+    GL_TEXTURE1,
     GL_TEXTURE_2D,
     GL_TEXTURE_MAG_FILTER,
     GL_TEXTURE_MIN_FILTER,
@@ -122,6 +125,7 @@ FRAGMENT_SHADER_SRC = """
 varying vec2 vUv;
 
 uniform sampler2D uBackdrop;
+uniform sampler2D uWaterTex; // real-time 2D shallow-water PDE field: (nx, ny, height, crestEnergy)
 uniform vec2 uRes;          // canvas logical size (px)
 uniform vec2 uPillSize;     // (width, height) in px
 uniform float uPillTop;     // top y offset inside canvas (px)
@@ -136,6 +140,9 @@ uniform vec2 uDropPos;      // top-center snap droplet tip in canvas logical coo
 uniform float uDropAmt;     // 0..1 metaball two-droplet liquid fusion strength
 uniform float uRipple;      // 0..1 post-merge subtle optical ripple & top-edge shimmer
 uniform float uRefract;     // 0..1 user-tunable glass refraction intensity & reach (0=flat clear glass, 0.5=default, 1.0=full-body lens)
+uniform float uTime;        // continuous elapsed seconds for live ocean wave simulation
+uniform float uOceanMode;   // 0..1 smooth blend between Liquid Glass (0) and Real Physics Water (1)
+uniform float uOceanTint;   // 0..1 water blue absorption tint (0=pure crystal clear water, 1=deep sapphire sea)
 
 // Polynomial smooth minimum for organic liquid surface-tension attachment
 float smin(float a, float b, float k) {
@@ -225,6 +232,89 @@ vec3 sampleBackdrop(vec2 pxPos) {
     // pxPos.y = 0 is also screen top, so uv.y = pxPos.y / uRes.y maps upright (1:1, NOT flipped!).
     vec2 uv = clamp(pxPos / uRes, vec2(0.002), vec2(0.998));
     return texture2D(uBackdrop, uv).rgb;
+}
+
+// ---------- True Real-Time 2D Shallow-Water Physics Renderer (Crisp B-Spline Anti-Aliased Lookup) ----------
+// 4-tap sub-texel bilinear box (C1 smooth quadratic B-spline) removes grid facets WITHOUT blockiness or blur!
+vec4 sampleWaterSmooth(vec2 uv) {
+    vec2 d = vec2(0.45) / vec2(84.0, 84.0);
+    vec4 c1 = texture2D(uWaterTex, clamp(uv + vec2( d.x,  d.y), vec2(0.004), vec2(0.996)));
+    vec4 c2 = texture2D(uWaterTex, clamp(uv + vec2(-d.x,  d.y), vec2(0.004), vec2(0.996)));
+    vec4 c3 = texture2D(uWaterTex, clamp(uv + vec2( d.x, -d.y), vec2(0.004), vec2(0.996)));
+    vec4 c4 = texture2D(uWaterTex, clamp(uv + vec2(-d.x, -d.y), vec2(0.004), vec2(0.996)));
+    return (c1 + c2 + c3 + c4) * 0.25;
+}
+
+vec3 renderPhysicsWater(vec2 p, vec2 pillCenter, float distIn, float bezelW, float rf, float rippleRing, float topKiss) {
+    // Map pixel inside the pill/card to [0..1] physics tank coordinates
+    vec2 pillMin = pillCenter - uPillSize * 0.5;
+    vec2 wuv = clamp((p - pillMin) / max(uPillSize, vec2(1.0)), vec2(0.004), vec2(0.996));
+    vec4 ws = sampleWaterSmooth(wuv);
+
+    // Unpack real physical surface slope (dh/dx, dh/dy), wave height, and wave-crest curvature energy
+    vec2 slope = (ws.rg * 2.0 - 1.0) * 1.85;
+    float waveH = (ws.b * 2.0 - 1.0);
+    float crestCurv = ws.a;
+
+    // 3D physical water normal (top-down view onto the live wave surface)
+    vec3 N = normalize(vec3(-slope.x, -slope.y, 1.0));
+    vec3 V = vec3(0.0, 0.0, 1.0);
+    vec3 L = normalize(vec3(-0.42, -0.55, 0.72));
+    vec3 H = normalize(L + V);
+
+    // 1) Physical Snell refraction of the desktop directly through the live heightfield normal
+    float refractScale = 16.0 + rf * 44.0;
+    vec2 waterRefractPos = p - N.xy * refractScale;
+    vec2 spread = N.xy * (refractScale * 0.12);
+    vec3 underBg;
+    underBg.r = sampleBackdrop(waterRefractPos + spread).r;
+    underBg.g = sampleBackdrop(waterRefractPos).g;
+    underBg.b = sampleBackdrop(waterRefractPos - spread).b;
+
+    // 2) User-tunable water absorption tint: 0% = pure crystal-clear colorless water, 100% = deep ocean blue
+    float tint = clamp(uOceanTint, 0.0, 1.0);
+    float crestT = clamp(waveH * 0.65 + 0.45, 0.0, 1.0);
+    vec3 deepSea = vec3(0.02, 0.16, 0.29);
+    vec3 midSea  = vec3(0.05, 0.36, 0.50);
+    vec3 shallowTurquoise = vec3(0.12, 0.64, 0.70);
+    vec3 seaBody = mix(deepSea, midSea, smoothstep(0.0, 0.85, crestT));
+
+    vec3 tintedBg = mix(underBg, underBg * vec3(0.76, 0.96, 1.05), tint);
+    float bodyMix = tint * mix(0.66, 0.50, crestT);
+    vec3 col = mix(tintedBg, seaBody, bodyMix);
+
+    // 3) True physics-coupled caustics: driven purely by live wave curvature (zero canned animation!)
+    float caust = clamp(crestCurv * 1.45, 0.0, 1.0);
+    vec3 caustCol = mix(vec3(0.96, 0.99, 1.0), vec3(0.28, 0.78, 0.88), tint);
+    col += caustCol * (caust * mix(0.16, 0.30, tint));
+
+    // 4) Subsurface scattering glowing softly through raised physical wave crests
+    float sss = pow(clamp(waveH * 0.85, 0.0, 1.0), 1.6) * (0.45 + 0.55 * max(dot(N, L), 0.0));
+    col += shallowTurquoise * (sss * 0.44 * tint);
+
+    // 5) Real Fresnel sky reflection & crisp specular glints strictly on real steep wave faces
+    float NdotV = max(dot(N, V), 0.0);
+    float fresnel = 0.03 + 0.97 * pow(1.0 - NdotV, 4.0);
+    vec3 clearRefl = mix(vec3(0.84, 0.90, 0.96), vec3(1.0, 1.0, 1.0), clamp(N.y * -0.5 + 0.5, 0.0, 1.0));
+    vec3 seaRefl   = mix(vec3(0.30, 0.60, 0.82), vec3(0.84, 0.94, 1.0), clamp(N.y * -0.5 + 0.5, 0.0, 1.0));
+    col = mix(col, mix(clearRefl, seaRefl, tint), clamp(fresnel * mix(0.30, 0.52, tint), 0.0, 0.62));
+
+    float NdotH = max(dot(N, H), 0.0);
+    float sunGlint = pow(NdotH, 88.0) * mix(0.85, 1.25, tint) + pow(NdotH, 18.0) * mix(0.08, 0.16, tint);
+    col += vec3(1.0, 0.99, 0.96) * sunGlint;
+
+    // 6) Natural whitecap shimmer ONLY where actual physics waves pile high & steep (e.g. real wall collision!)
+    float steep = length(slope);
+    float physFoam = smoothstep(0.52, 1.35, max(waveH, 0.0) * 0.75 + steep * 0.55 + crestCurv * 0.45);
+    col = mix(col, vec3(0.96, 0.99, 1.0), physFoam * mix(0.38, 0.55, tint));
+
+    // Clean liquid glass vessel rim + subtle top-merge ripple shimmer
+    float edgeRim = smoothstep(1.8, 0.0, distIn);
+    float innerRim = clamp(1.0 - distIn / min(bezelW * 0.55, 22.0), 0.0, 1.0);
+    vec3 rimCol = mix(vec3(0.96, 0.98, 1.0), vec3(0.72, 0.92, 1.0), tint);
+    col += rimCol * (edgeRim * 0.30 + pow(innerRim, 3.0) * 0.12);
+    col += vec3(0.88, 0.96, 1.0) * (rippleRing * 0.24 + topKiss * 0.34);
+    return col;
 }
 
 void main() {
@@ -335,6 +425,12 @@ void main() {
     glass += vec3(1.0) * (specTop * 0.62 + specBot * 0.34 + hairline * rimStrength * 0.50 + mouseGlow * 0.34);
     glass += vec3(0.84, 0.94, 1.0) * (rippleRing * 0.22 + topKiss * 0.32);
 
+    // Smoothly blend into Real Physics Water when Ocean Mode is enabled!
+    if (uOceanMode > 0.001) {
+        vec3 waterCol = renderPhysicsWater(p, pillCenter, distIn, bezelW, rf, rippleRing, topKiss);
+        glass = mix(glass, waterCol, clamp(uOceanMode, 0.0, 1.0));
+    }
+
     // Subtle dark outer micro-outline on bright white backgrounds for razor-sharp edge
     float darkEdge = smoothstep(1.4, 0.0, distIn) * smoothstep(0.55, 0.92, uLum) * 0.17;
     glass = mix(glass, vec3(0.05, 0.07, 0.12), darkEdge);
@@ -366,6 +462,136 @@ class Spring:
             self.value = self.target
             self.vel = 0.0
         return self.value
+
+
+class WaterPoolSim:
+    """Real-time 2D Shallow-Water Wave Equation (PDE) Physics Simulator.
+    - 9-point isotropic Laplacian with reflective Neumann vessel boundaries (real wall bounces!)
+    - Inertial sloshing body force from window drag acceleration (whole water body tilts, crashes & rebounds!)
+    - Click impulses physically depress the surface and radiate reflective ripples
+    - Gentle non-repeating wind puffs keep the pool organically alive at rest
+    """
+
+    def __init__(self, w: int = 84, h: int = 84):
+        self.w = w
+        self.h = h
+        self.u = np.zeros((h, w), dtype=np.float32)       # surface height
+        self.v = np.zeros((h, w), dtype=np.float32)       # vertical velocity
+        self._rgba = np.zeros((h, w, 4), dtype=np.uint8)
+        self._rgba[:, :, 0] = 128
+        self._rgba[:, :, 1] = 128
+        self._rgba[:, :, 2] = 128
+
+        # Normalized [-1, 1] spatial coordinates for real inertial sloshing body force
+        xs = np.linspace(-1.0, 1.0, w, dtype=np.float32)
+        ys = np.linspace(-1.0, 1.0, h, dtype=np.float32)
+        self._gx, self._gy = np.meshgrid(xs, ys)
+        self._acc_dt = 0.0
+        self._wind_timer = 0.05
+        # Non-repeating random-walk states for continuous physical wave-tank swells along edges
+        self._swell_ph1 = random.uniform(0.0, 6.28)
+        self._swell_ph2 = random.uniform(0.0, 6.28)
+        self._swell_amp1 = 0.16
+        self._swell_amp2 = 0.12
+        self._edge_y = np.linspace(0.0, 1.0, h, dtype=np.float32)
+        self._edge_x = np.linspace(0.0, 1.0, w, dtype=np.float32)
+
+    def poke(self, u_norm: float, v_norm: float, strength: float = -0.68, radius: float = 4.6):
+        """Physically depress or lift the water surface with a smooth cosine bell (clean single expanding ring, zero pixelated ringing!)."""
+        cx = max(2.0, min(self.w - 3.0, u_norm * (self.w - 1)))
+        cy = max(2.0, min(self.h - 3.0, v_norm * (self.h - 1)))
+        rad = max(3.2, float(radius))
+        r_int = int(math.ceil(rad))
+        x0 = max(0, int(cx) - r_int)
+        x1 = min(self.w, int(cx) + r_int + 1)
+        y0 = max(0, int(cy) - r_int)
+        y1 = min(self.h, int(cy) + r_int + 1)
+        yy, xx = np.mgrid[y0:y1, x0:x1]
+        dist = np.sqrt((xx - cx) ** 2 + (yy - cy) ** 2)
+        mask = dist < rad
+        # Smooth Hann/cosine bell has zero sharp frequency tail -> radiates one clean ring instead of jagged concentric echoes!
+        bell = np.where(mask, 0.5 * (1.0 + np.cos(math.pi * np.minimum(dist / rad, 1.0))), 0.0).astype(np.float32)
+        self.v[y0:y1, x0:x1] += bell * strength
+
+    def poke_organic(self, u_norm: float, v_norm: float, strength: float = -0.18, radius: float = 4.2):
+        """Drop a smooth random organic shape (circle, tilted ellipse, or irregular organic splash) with clean single-ring bell."""
+        cx = max(3.0, min(self.w - 4.0, u_norm * (self.w - 1)))
+        cy = max(3.0, min(self.h - 4.0, v_norm * (self.h - 1)))
+        rad = max(3.4, float(radius))
+        # Randomly choose aspect stretch & organic lobing so ripples aren't all identical circles
+        aspect = random.uniform(1.0, 2.3)
+        angle = random.uniform(0.0, math.pi * 2.0)
+        lobe2 = random.uniform(-0.22, 0.22)
+        lobe3 = random.uniform(-0.16, 0.16)
+        phase3 = random.uniform(0.0, math.pi * 2.0)
+
+        max_r = rad * aspect * 1.3
+        r_int = int(math.ceil(max_r))
+        x0 = max(0, int(cx) - r_int)
+        x1 = min(self.w, int(cx) + r_int + 1)
+        y0 = max(0, int(cy) - r_int)
+        y1 = min(self.h, int(cy) + r_int + 1)
+        yy, xx = np.mgrid[y0:y1, x0:x1]
+        dx = xx - cx
+        dy = yy - cy
+        ca, sa = math.cos(angle), math.sin(angle)
+        xr = (dx * ca + dy * sa) / aspect
+        yr = (-dx * sa + dy * ca)
+        theta = np.arctan2(yr, xr)
+        local_rad = rad * (1.0 + lobe2 * np.cos(2.0 * theta) + lobe3 * np.sin(3.0 * theta + phase3))
+        dist = np.sqrt(xr * xr + yr * yr)
+        norm_d = np.minimum(dist / np.maximum(local_rad, 2.5), 1.0)
+        bell = np.where(norm_d < 1.0, 0.5 * (1.0 + np.cos(math.pi * norm_d)), 0.0).astype(np.float32)
+        self.v[y0:y1, x0:x1] += bell * strength
+
+    def step(self, dt: float, slosh_x: float = 0.0, slosh_y: float = 0.0, freq_pct: int = 50):
+        """Advance PDE with fixed physical substeps so wave speed is frame-rate independent and always calm & weighted."""
+        self._acc_dt = min(0.05, self._acc_dt + dt)
+        fixed_dt = 1.0 / 90.0
+
+        # User-tunable auto-ripple frequency (0% = calm mirror pool, 50% = current default, 100% = lively brisk ripples)
+        if freq_pct > 0:
+            rate = (float(freq_pct) / 50.0) ** 1.35
+            self._wind_timer -= dt * rate
+            if self._wind_timer <= 0.0:
+                self._wind_timer = random.uniform(0.08, 0.16)
+                rx = random.uniform(0.06, 0.94)
+                ry = random.uniform(0.06, 0.94)
+                self.poke_organic(rx, ry, strength=random.uniform(-0.18, 0.18), radius=random.uniform(3.4, 5.0))
+
+        # Apply container inertial sloshing force across the entire water body
+        if abs(slosh_x) > 1e-4 or abs(slosh_y) > 1e-4:
+            tilt = (self._gx * slosh_x + self._gy * slosh_y)
+            self.v += tilt * (dt * 2.8)
+
+        c2 = 0.18
+        damp = 0.9915
+        while self._acc_dt >= fixed_dt:
+            self._acc_dt -= fixed_dt
+            p = np.pad(self.u, 1, mode="edge")
+            lap = (
+                0.20 * (p[:-2, 1:-1] + p[2:, 1:-1] + p[1:-1, :-2] + p[1:-1, 2:])
+                + 0.05 * (p[:-2, :-2] + p[:-2, 2:] + p[2:, :-2] + p[2:, 2:])
+                - self.u
+            )
+            self.v = (self.v + lap * c2) * damp
+            self.u = np.clip(self.u + self.v, -1.6, 1.6)
+            self.u -= float(self.u.mean()) * 0.02
+
+    def pack_rgba(self) -> np.ndarray:
+        """Pack live (slope_x, slope_y, height, crest_curvature) into RGBA8 for hardware GL_LINEAR sampling."""
+        p = np.pad(self.u, 1, mode="edge")
+        gx = (p[1:-1, 2:] - p[1:-1, :-2]) * 1.45
+        gy = (p[2:, 1:-1] - p[:-2, 1:-1]) * 1.45
+        # Positive curvature at wave peaks focuses sunlight into real physics-coupled caustics
+        lap = (p[:-2, 1:-1] + p[2:, 1:-1] + p[1:-1, :-2] + p[1:-1, 2:] - 4.0 * self.u)
+        curv = np.clip(-lap * 2.4, 0.0, 1.0)
+
+        self._rgba[:, :, 0] = np.clip((gx * 0.5 + 0.5) * 255.0, 0.0, 255.0).astype(np.uint8)
+        self._rgba[:, :, 1] = np.clip((gy * 0.5 + 0.5) * 255.0, 0.0, 255.0).astype(np.uint8)
+        self._rgba[:, :, 2] = np.clip((self.u * 0.42 + 0.5) * 255.0, 0.0, 255.0).astype(np.uint8)
+        self._rgba[:, :, 3] = np.clip(curv * 255.0, 0.0, 255.0).astype(np.uint8)
+        return self._rgba
 
 
 DROP_FRAGMENT_SHADER_SRC = """
@@ -483,6 +709,7 @@ class TopSnapDropIndicator(QOpenGLWidget):
         self._program = 0
         self._vbo = 0
         self._tex = 0
+        self._water_tex = 0
         self._tex_w = 0
         self._tex_h = 0
         self._a_pos_loc = -1
@@ -657,6 +884,9 @@ class LiquidIslandWidget(QOpenGLWidget):
         target_fps: int = 120,
         capture_mode: bool = False,
         refraction_pct: int = 50,
+        ocean_mode: bool = False,
+        ocean_tint_pct: int = 0,
+        ocean_freq_pct: int = 50,
     ):
         super().__init__()
         self.setWindowFlags(
@@ -674,6 +904,7 @@ class LiquidIslandWidget(QOpenGLWidget):
         self._program = 0
         self._vbo = 0
         self._tex = 0
+        self._water_tex = 0
         self._tex_w = 0
         self._tex_h = 0
         self._a_pos_loc = -1
@@ -802,6 +1033,15 @@ class LiquidIslandWidget(QOpenGLWidget):
         self._capture_mode = bool(capture_mode)
         self._capture_freeze_pending = bool(capture_mode)
         self._refraction_pct = max(0, min(100, int(refraction_pct)))
+        self._ocean_mode = bool(ocean_mode)
+        self._ocean_tint_pct = max(0, min(100, int(ocean_tint_pct)))
+        self._ocean_freq_pct = max(0, min(100, int(ocean_freq_pct)))
+        self._ocean_spring = Spring(1.0 if self._ocean_mode else 0.0, stiffness=120.0, damping=20.0)
+        self._shader_start_ts = time.monotonic()
+        self._water_sim = WaterPoolSim(84, 84)
+        self._last_win_pos = QPoint(self.x(), self.y())
+        self._prev_drag_vx = 0.0
+        self._prev_drag_vy = 0.0
         self._last_frame_ts = time.monotonic()
         self._last_mask_rect = (0, 0, 0, 0)
 
@@ -851,6 +1091,25 @@ class LiquidIslandWidget(QOpenGLWidget):
     def set_refraction_pct(self, pct: int):
         """Adjust glass refraction strength & inward reach (0 = flat clear glass, 50 = default, 100 = full-body lens)."""
         self._refraction_pct = max(0, min(100, int(pct)))
+        self._wake_high_fps()
+        self.update()
+
+    def set_ocean_mode(self, enabled: bool):
+        """Toggle between Liquid Glass and Top-Down Real-Time Ocean Surface shader mode."""
+        self._ocean_mode = bool(enabled)
+        self._ocean_spring.target = 1.0 if self._ocean_mode else 0.0
+        self._wake_high_fps()
+        self.update()
+
+    def set_ocean_tint_pct(self, pct: int):
+        """Adjust ocean blue tint (0 = pure colorless transparent flowing water, 100 = deep sapphire sea)."""
+        self._ocean_tint_pct = max(0, min(100, int(pct)))
+        self._wake_high_fps()
+        self.update()
+
+    def set_ocean_freq_pct(self, pct: int):
+        """Adjust auto-ripple frequency (0 = completely calm until clicked/dragged, 50 = default, 100 = lively ripples)."""
+        self._ocean_freq_pct = max(0, min(100, int(pct)))
         self._wake_high_fps()
         self.update()
 
@@ -1022,9 +1281,10 @@ class LiquidIslandWidget(QOpenGLWidget):
 
         self._a_pos_loc = glGetAttribLocation(self._program, "aPos")
         for name in (
-            "uBackdrop", "uRes", "uPillSize", "uPillTop", "uRadius",
+            "uBackdrop", "uWaterTex", "uRes", "uPillSize", "uPillTop", "uRadius",
             "uTension", "uLum", "uAccent", "uAccentAmt", "uMouse", "uMouseActive",
             "uDropPos", "uDropAmt", "uRipple", "uRefract",
+            "uTime", "uOceanMode", "uOceanTint",
         ):
             self._uniforms[name] = glGetUniformLocation(self._program, name)
 
@@ -1039,6 +1299,18 @@ class LiquidIslandWidget(QOpenGLWidget):
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR)
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE)
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE)
+
+        self._water_tex = glGenTextures(1)
+        glBindTexture(GL_TEXTURE_2D, self._water_tex)
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR)
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR)
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE)
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE)
+        init_rgba = self._water_sim.pack_rgba()
+        glTexImage2D(
+            GL_TEXTURE_2D, 0, GL_RGBA8, self._water_sim.w, self._water_sim.h, 0,
+            GL_RGBA, GL_UNSIGNED_BYTE, init_rgba
+        )
 
     def _compile_shader(self, src: str, stype: int) -> int:
         s = glCreateShader(stype)
@@ -1205,6 +1477,24 @@ class LiquidIslandWidget(QOpenGLWidget):
         if self._merge_ripple_t < 1.0:
             self._merge_ripple_t = min(1.0, self._merge_ripple_t + dt / 0.68)
 
+        # Advance real 2D shallow-water PDE physics simulation using true window velocity & acceleration!
+        cur_wpos = self.pos()
+        if dt > 0.001:
+            vx = (cur_wpos.x() - self._last_win_pos.x()) / max(dt, 0.006)
+            vy = (cur_wpos.y() - self._last_win_pos.y()) / max(dt, 0.006)
+            self._last_win_pos = cur_wpos
+            # Smooth instantaneous velocity slightly to avoid discrete pixel-step spikes
+            svx = self._prev_drag_vx * 0.55 + vx * 0.45
+            svy = self._prev_drag_vy * 0.55 + vy * 0.45
+            ax = (svx - self._prev_drag_vx) / max(dt, 0.012)
+            ay = (svy - self._prev_drag_vy) / max(dt, 0.012)
+            self._prev_drag_vx = svx
+            self._prev_drag_vy = svy
+            if self._ocean_mode or self._ocean_spring.value > 0.01:
+                slosh_fx = max(-0.45, min(0.45, -ax / 5200.0))
+                slosh_fy = max(-0.45, min(0.45, -ay / 5200.0))
+                self._water_sim.step(dt, slosh_fx, slosh_fy, freq_pct=self._ocean_freq_pct)
+
         float_top = 0.0 if self._docked else 34.0
 
         font_delta = max(0, self._lyric_font_size - 10)
@@ -1312,6 +1602,7 @@ class LiquidIslandWidget(QOpenGLWidget):
             self._pin_vis_spring,
             self._poster_lyrics_spring,
             self._poster_lrc_scroll_spring,
+            self._ocean_spring,
         )
         any_spring_moving = False
         for sp in springs:
@@ -1319,9 +1610,10 @@ class LiquidIslandWidget(QOpenGLWidget):
             if abs(sp.value - sp.target) > 0.03 or abs(sp.vel) > 0.03:
                 any_spring_moving = True
 
-        # Zero-compromise adaptive refresh rate: 60/120fps whenever anything moves/plays/interacts, 30fps static idle
+        # Zero-compromise adaptive refresh rate: 60/120fps whenever anything moves/plays/interacts (or live ocean waves), 30fps static idle
         need_high_fps = (
-            has_media_playing
+            self._ocean_mode
+            or has_media_playing
             or want_expand
             or vol_active
             or self._hovered
@@ -1444,12 +1736,24 @@ class LiquidIslandWidget(QOpenGLWidget):
             glTexSubImage2D(GL_TEXTURE_2D, 0, sub_x0, sub_y0, sub_w, sub_h, GL_BGRA, GL_UNSIGNED_BYTE, bgra)
             glPixelStorei(GL_UNPACK_ROW_LENGTH, 0)
 
-        # 3. Render True Optical Liquid Glass Shader
+        # Upload live 2D shallow-water PDE heightfield to GL_TEXTURE1 when Physics Water mode is active
+        if self._ocean_spring.value > 0.001 and self._water_tex:
+            glActiveTexture(GL_TEXTURE1)
+            glBindTexture(GL_TEXTURE_2D, self._water_tex)
+            water_rgba = self._water_sim.pack_rgba()
+            glTexSubImage2D(
+                GL_TEXTURE_2D, 0, 0, 0, self._water_sim.w, self._water_sim.h,
+                GL_RGBA, GL_UNSIGNED_BYTE, water_rgba
+            )
+            glActiveTexture(GL_TEXTURE0)
+
+        # 3. Render True Optical Liquid Glass / Real Physics Water Shader
         glEnable(GL_BLEND)
         glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA)
         glUseProgram(self._program)
 
         glUniform1i(self._uniforms["uBackdrop"], 0)
+        glUniform1i(self._uniforms["uWaterTex"], 1)
         glUniform2f(self._uniforms["uRes"], float(self.CANVAS_W), float(self.CANVAS_H))
         glUniform2f(self._uniforms["uPillSize"], float(self._w_spring.value), float(self._h_spring.value))
         glUniform1f(self._uniforms["uPillTop"], float(self._top_spring.value))
@@ -1465,6 +1769,9 @@ class LiquidIslandWidget(QOpenGLWidget):
         glUniform1f(self._uniforms["uDropAmt"], float(max(0.0, min(1.0, self._drop_amt_spring.value))))
         glUniform1f(self._uniforms["uRipple"], float(self._merge_ripple_t if self._merge_ripple_t < 1.0 else 0.0))
         glUniform1f(self._uniforms["uRefract"], float(self._refraction_pct) / 100.0)
+        glUniform1f(self._uniforms["uTime"], float(time.monotonic() - self._shader_start_ts))
+        glUniform1f(self._uniforms["uOceanMode"], float(max(0.0, min(1.0, self._ocean_spring.value))))
+        glUniform1f(self._uniforms["uOceanTint"], float(self._ocean_tint_pct) / 100.0)
 
         glBindBuffer(GL_ARRAY_BUFFER, self._vbo)
         glEnableVertexAttribArray(self._a_pos_loc)
@@ -1485,7 +1792,9 @@ class LiquidIslandWidget(QOpenGLWidget):
         painter.end()
 
     def _fg_colors(self):
-        if self._lum_smooth > 0.62:
+        ocean_darken = max(0.0, min(1.0, self._ocean_spring.value)) * (self._ocean_tint_pct / 100.0) * 0.68
+        effective_lum = self._lum_smooth * (1.0 - ocean_darken)
+        if effective_lum > 0.62:
             primary = QColor(18, 22, 32, 242)
             secondary = QColor(45, 52, 68, 195)
             halo = QColor(255, 255, 255, 135)
@@ -2631,6 +2940,12 @@ class LiquidIslandWidget(QOpenGLWidget):
             return
         self._wake_high_fps()
         pos = event.position()
+        if self._ocean_mode:
+            pill_now = self._pill_rect()
+            if pill_now.contains(pos) and pill_now.width() > 1.0 and pill_now.height() > 1.0:
+                u_norm = (pos.x() - pill_now.left()) / pill_now.width()
+                v_norm = (pos.y() - pill_now.top()) / pill_now.height()
+                self._water_sim.poke(u_norm, v_norm, strength=-0.72, radius=4.8)
         self._press_on_jump_target = False
         self._press_on_poster_stage = False
         self._press_to_expand = False
